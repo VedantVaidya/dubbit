@@ -1,0 +1,348 @@
+"""Local web app: FastAPI JSON API + the single-page UI in dubbit/web/."""
+from __future__ import annotations
+
+import shutil
+import threading
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import audio, characters, elevenlabs as el, pipeline
+from .audio import SR
+from .config import settings
+from .job import EMOTIONS, KEEP_ORIGINAL, Job
+
+WEB = Path(__file__).parent / "web"
+app = FastAPI(title="dubbit")
+_threads: dict[str, threading.Thread] = {}
+_lock = threading.Lock()
+
+
+# ------------------------------------------------------------------ helpers
+def _job(job_id: str) -> Job:
+    try:
+        return Job(job_id)
+    except FileNotFoundError:
+        raise HTTPException(404, "No such project")
+
+
+def _running(job_id: str) -> bool:
+    t = _threads.get(job_id)
+    return bool(t and t.is_alive())
+
+
+def _start(job: Job, approve: bool = False, upload: bool = False) -> None:
+    with _lock:
+        if _running(job.id):
+            return
+
+        def work():
+            status = pipeline.run(job, log=lambda m: None, approve=approve)
+            if status == "done" and upload:
+                from . import youtube
+                try:
+                    youtube.upload(job, log=lambda m: (job.state.log.append(m), job.save()))
+                except Exception as e:  # noqa: BLE001
+                    job.state.log.append(f"YouTube upload failed: {e}")
+                    job.save()
+
+        t = threading.Thread(target=work, daemon=True)
+        _threads[job.id] = t
+        t.start()
+
+
+def _summary(job: Job) -> dict:
+    st = job.state
+    status = st.status
+    if status == "running" and not _running(job.id):
+        status = "stopped"  # the app was restarted mid-run
+    pending = status in ("done", "stopped") and "mix" not in st.done_steps and bool(st.output)
+    return {"id": st.id, "name": Path(st.video).stem, "status": status, "message": st.message,
+            "step": st.step, "progress": st.progress, "done_steps": st.done_steps,
+            "duration": st.duration, "created": st.created, "updated": st.updated,
+            "has_output": bool(st.output and Path(st.output).exists()),
+            "has_thumb": job.thumbnail.exists(), "pending_changes": pending,
+            "youtube_id": st.youtube_id}
+
+
+# ------------------------------------------------------------------ app info
+_sub_cache: dict = {"t": 0.0, "data": None}
+
+
+def _subscription() -> dict:
+    """Credit balance, asked from ElevenLabs at most once a minute."""
+    import time
+    if _sub_cache["data"] is None or time.time() - _sub_cache["t"] > 60:
+        _sub_cache["data"], _sub_cache["t"] = el.subscription(), time.time()
+    return _sub_cache["data"]
+
+@app.get("/api/info")
+def info():
+    out = {"mock_elevenlabs": settings.mock_elevenlabs, "mock_claude": settings.mock_claude, "claude_backend": settings.claude_backend,
+           "tts_model": settings.tts_model, "credit_cap": settings.max_credits_per_run,
+           "emotions": EMOTIONS, "keep_original": KEEP_ORIGINAL}
+    try:
+        s = _subscription()
+        out["credits_left"] = int(s.get("character_limit", 0)) - int(s.get("character_count", 0))
+        out["plan"] = s.get("tier")
+    except Exception as e:  # noqa: BLE001
+        out["credits_error"] = str(e)
+    return out
+
+
+@app.get("/api/voices")
+def voices(refresh: bool = False):
+    try:
+        return el.list_voices(refresh=refresh)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/library")
+def library(search: str = "", language: str = "hi", gender: str = "", age: str = "", page: int = 0):
+    try:
+        return el.search_library(search, language, gender, age, page)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, str(e))
+
+
+class AddVoice(BaseModel):
+    public_owner_id: str
+    voice_id: str
+    name: str
+
+
+@app.post("/api/library/add")
+def library_add(body: AddVoice):
+    try:
+        return el.add_library_voice(body.public_owner_id, body.voice_id, body.name)
+    except el.ElevenLabsError as e:
+        msg = str(e)
+        if "voice_limit" in msg or "limit" in msg.lower():
+            msg = ("Your ElevenLabs plan has no free voice slots. Remove a voice you don't use "
+                   "on elevenlabs.io (My Voices), then try again.")
+        raise HTTPException(400, msg)
+
+
+@app.get("/api/characters")
+def get_characters():
+    return [{"name": n, "voice_id": c.get("voice_id"), "voice_name": c.get("voice_name")}
+            for n, c in characters.load().items()]
+
+
+# ------------------------------------------------------------------ projects
+@app.get("/api/jobs")
+def list_jobs():
+    return [_summary(j) for j in Job.all()]
+
+
+@app.post("/api/jobs")
+async def create_job(file: UploadFile | None = File(None), path: str = Form(""),
+                     context: str = Form(""), upload: bool = Form(False)):
+    if file is not None and file.filename:
+        dest = settings.inbox_dir / Path(file.filename).name
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(file.file, f, length=8 << 20)
+        src = dest
+    elif path.strip():
+        src = Path(path.strip()).expanduser()
+        if not src.exists():
+            raise HTTPException(400, f"File not found: {src}")
+    else:
+        raise HTTPException(400, "Choose a video file")
+    job = Job.create(src, context=context.strip())
+    _start(job, upload=upload)
+    return _summary(job)
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str):
+    job = _job(job_id)
+    lib = characters.load()
+    speakers = []
+    for spk, info in job.state.speakers.items():
+        ch = info.get("character")
+        speakers.append({"id": spk, **info,
+                         "voice_id": lib.get(ch or "", {}).get("voice_id"),
+                         "voice_name": lib.get(ch or "", {}).get("voice_name")})
+    segs = []
+    for s in job.load_segments():
+        d = asdict(s)
+        d["hindi"] = s.hindi
+        d["changed"] = s.kind == "speech" and s.character != KEEP_ORIGINAL and not s.pieces
+        for p in d["phrases"]:
+            p.pop("rms", None)
+        d.pop("tts_file", None)
+        segs.append(d)
+    return {**_summary(job), "context": job.state.context, "estimate": job.state.estimate,
+            "credits_spent": job.state.credits_spent, "log": job.state.log[-60:],
+            "unresolved": pipeline.unresolved_speakers(job) if job.state.speakers else [],
+            "speakers": speakers, "segments": segs}
+
+
+class RunReq(BaseModel):
+    approve: bool = False
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str):
+    _job(job_id)
+    if _running(job_id):
+        raise HTTPException(409, "This project is still working. Wait for it to pause or finish, then delete it.")
+    from .job import delete_job as _delete
+    _threads.pop(job_id, None)
+    return {"removed": _delete(job_id)}
+
+
+@app.post("/api/jobs/{job_id}/run")
+def run_job(job_id: str, req: RunReq):
+    job = _job(job_id)
+    _start(job, approve=req.approve)
+    return {"ok": True}
+
+
+class ContextReq(BaseModel):
+    context: str
+
+
+@app.put("/api/jobs/{job_id}/context")
+def set_context(job_id: str, req: ContextReq):
+    job = _job(job_id)
+    job.state.context = req.context.strip()
+    job.save()
+    return {"ok": True}
+
+
+class SpeakerReq(BaseModel):
+    character: str
+    voice_id: str | None = None
+
+
+@app.put("/api/jobs/{job_id}/speakers/{spk}")
+def set_speaker(job_id: str, spk: str, req: SpeakerReq):
+    job = _job(job_id)
+    if _running(job_id):
+        raise HTTPException(409, "Wait until the current step finishes")
+    if req.character != KEEP_ORIGINAL and not req.voice_id and not characters.voice_for(req.character):
+        raise HTTPException(400, f"Choose a voice for {req.character}")
+    try:
+        pipeline.assign_speaker(job, spk, req.character, req.voice_id)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "unresolved": pipeline.unresolved_speakers(job)}
+
+
+class LineReq(BaseModel):
+    phrases: list[str] | None = None
+    emotion: list[str] | None = None
+    character: str | None = None
+    keep_original: bool | None = None
+
+
+@app.patch("/api/jobs/{job_id}/lines/{sid}")
+def edit_line(job_id: str, sid: int, req: LineReq):
+    job = _job(job_id)
+    if _running(job_id):
+        raise HTTPException(409, "Wait until the current step finishes")
+    pipeline.edit_line(job, sid, phrases=req.phrases, emotion=req.emotion,
+                       character=req.character, keep_original=req.keep_original)
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/youtube")
+def youtube_upload(job_id: str):
+    job = _job(job_id)
+    from . import youtube
+
+    def work():
+        try:
+            youtube.upload(job, log=lambda m: (job.state.log.append(m), job.save()))
+        except Exception as e:  # noqa: BLE001
+            job.state.log.append(f"YouTube upload failed: {e}")
+            job.save()
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ media
+def _file(p: Path, media_type: str | None = None) -> FileResponse:
+    if not p.exists():
+        raise HTTPException(404, "Not ready yet")
+    return FileResponse(p, media_type=media_type, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/media/{job_id}/video/{which}")
+def media_video(job_id: str, which: str):
+    job = _job(job_id)
+    if which == "dubbed":
+        return _file(Path(job.state.output), "video/mp4")
+    return _file(Path(job.state.video), "video/mp4")
+
+
+@app.get("/media/{job_id}/thumb.jpg")
+def media_thumb(job_id: str):
+    return _file(_job(job_id).thumbnail, "image/jpeg")
+
+
+@app.get("/media/{job_id}/speaker/{spk}.mp3")
+def media_speaker(job_id: str, spk: str):
+    job = _job(job_id)
+    if "/" in spk or ".." in spk:
+        raise HTTPException(400)
+    return _file(job.speakers_dir / f"{spk}.mp3", "audio/mpeg")
+
+
+@app.get("/media/{job_id}/line/{sid}/{which}")
+def media_line(job_id: str, sid: int, which: str):
+    """which = original.mp3 (the actor, with music) | hindi.wav (the dubbed voice)."""
+    job = _job(job_id)
+    s = next((x for x in job.load_segments() if x.id == sid), None)
+    if s is None:
+        raise HTTPException(404)
+    job.clips_dir.mkdir(exist_ok=True)
+    if which == "original.mp3":
+        out = job.clips_dir / f"orig_{sid:05d}.mp3"
+        if not out.exists():
+            audio.ffmpeg("-ss", f"{max(0, s.start - 0.1):.3f}", "-to", f"{s.end + 0.2:.3f}",
+                         "-i", job.audio_wav, "-b:a", "128k", out)
+        return _file(out, "audio/mpeg")
+    if which == "hindi.wav":
+        if not s.pieces:
+            raise HTTPException(404, "Not recorded yet")
+        t0 = max(0, s.start - 0.1)
+        end = max(p["start"] + p["dur"] for p in s.pieces) + 0.2
+        y = np.zeros(int((end - t0) * SR), dtype=np.float32)
+        for p in s.pieces:
+            f = Path(p["file"])
+            if f.exists():
+                clip = audio.read_mono(f) * (10 ** (p["gain_db"] / 20))
+                a = int((p["start"] - t0) * SR)
+                y[a:a + len(clip)] += clip[: len(y) - a]
+        peak = float(np.abs(y).max() or 1)
+        out = job.clips_dir / f"hindi_{sid:05d}.wav"
+        audio.write_wav(out, y / max(1.0, peak / 0.99))
+        return _file(out, "audio/wav")
+    raise HTTPException(404)
+
+
+# ------------------------------------------------------------------ UI
+@app.get("/")
+def index():
+    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+
+def launch(port: int = 7860, open_browser: bool = True) -> None:
+    import uvicorn
+    import webbrowser
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

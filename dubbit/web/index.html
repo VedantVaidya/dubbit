@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dubbit</title>
+  <link rel="stylesheet" href="/static/style.css?v=9">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/"><span class="logo">द</span> dubbit</a>
+    <div class="topbar-right">
+      <span id="mode-chip" class="chip chip-warn" hidden></span>
+      <span id="credits-chip" class="chip"></span>
+    </div>
+  </header>
+  <main id="app"></main>
+
+  <dialog id="new-dialog">
+    <form id="new-form" method="dialog">
+      <h2>New Hindi dub</h2>
+      <label class="drop" id="drop">
+        <input type="file" id="file-input" accept="video/*" hidden>
+        <div class="drop-icon">⬆</div>
+        <div><strong>Drop a video here</strong> or click to choose</div>
+        <div class="muted small" id="drop-name">The original-language video (MP4, MOV, MKV…)</div>
+      </label>
+      <details class="path-details">
+        <summary>Or use a file already on this Mac</summary>
+        <input type="text" id="path-input" placeholder="/Users/you/Videos/mission.mp4">
+      </details>
+      <label class="field">
+        <span>What is this video?</span>
+        <input type="text" id="context-input" placeholder="GTA V, mission ‘Complications’: Michael, Franklin, Simeon">
+        <span class="hint">Helps the translation: game, scene, who is talking.</span>
+      </label>
+      <label class="check"><input type="checkbox" id="upload-input"> Upload to YouTube when it’s finished</label>
+      <div class="progress" id="upload-progress" hidden><div></div></div>
+      <p class="error" id="new-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="new-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="new-submit">Start dubbing</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="del-dialog">
+    <form method="dialog">
+      <h2>Delete this project?</h2>
+      <p id="del-text"></p>
+      <ul class="del-list">
+        <li>Deleted: the Hindi script, character choices for this video, and the dubbed video.</li>
+        <li>Kept: your original video file, your characters and their voices, and recorded voice lines (re-dubbing the same video costs no ElevenLabs credits).</li>
+      </ul>
+      <p class="error" id="del-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="del-cancel">Cancel</button>
+        <button type="button" class="btn btn-danger" id="del-confirm">Delete project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="lib-dialog" class="lib-dialog">
+    <div class="lib-head">
+      <div>
+        <h2>Find more voices</h2>
+        <p class="muted small">ElevenLabs’ public voice library. Adding a voice is free and puts it in your voice list (it uses one of your plan’s voice slots).</p>
+      </div>
+      <button type="button" class="btn btn-icon" id="lib-close" title="Close">✕</button>
+    </div>
+    <div class="lib-filters">
+      <input type="text" id="lib-q" placeholder="Search, e.g. deep, gangster, old man, news…">
+      <select id="lib-lang"><option value="hi">Hindi voices</option><option value="">Any language</option></select>
+      <select id="lib-gender"><option value="">Any gender</option><option value="male">Male</option><option value="female">Female</option></select>
+      <select id="lib-age"><option value="">Any age</option><option value="young">Young</option><option value="middle_aged">Middle aged</option><option value="old">Old</option></select>
+    </div>
+    <div id="lib-list" class="lib-list"></div>
+    <div class="lib-more"><button type="button" class="btn" id="lib-more" hidden>Show more</button></div>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js?v=9"></script>
+</body>
+</html>

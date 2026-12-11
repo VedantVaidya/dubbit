@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+secrets/
+jobs/
+cache/
+inbox/
+library/
+*.egg-info/
+.gradio/
+
+# videos (large, and not ours to publish)
+*.mp4
+*.mov
+*.mkv
+*.webm
+.DS_Store

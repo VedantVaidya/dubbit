@@ -1,0 +1,32 @@
+[project]
+name = "dubbit"
+version = "0.1.0"
+description = "Automatic Hindi dubbing of game cutscene videos with ElevenLabs + Claude"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "anthropic>=2.20",
+  "requests",
+  "python-dotenv",
+  "numpy",
+  "soundfile",
+  "pydantic>=2",
+  "fastapi",
+  "uvicorn",
+  "python-multipart",
+  "librosa",
+  "google-api-python-client",
+  "google-auth-oauthlib",
+  "demucs",
+  "resemblyzer",
+  "setuptools<80",  # resemblyzer's webrtcvad still imports pkg_resources
+]
+
+[project.scripts]
+dubbit = "dubbit.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["dubbit"]
