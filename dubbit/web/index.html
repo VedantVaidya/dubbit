@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>dubbit</title>
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
-  <link rel="stylesheet" href="/static/style.css?v=19">
+  <link rel="stylesheet" href="/static/style.css?v=23">
 </head>
 <body>
   <header class="topbar">
@@ -77,8 +77,9 @@
 
   <dialog id="lib-dialog" class="lib-dialog">
     <div class="lib-head">
+      <button type="button" class="btn btn-ghost btn-sm lib-back" id="lib-back" hidden>← Back to voices</button>
       <div>
-        <h2>Find more voices</h2>
+        <h2 id="lib-title">Find more voices</h2>
         <p class="muted small">ElevenLabs’ public voice library. Adding a voice is free and puts it in your voice list (it uses one of your plan’s voice slots).</p>
       </div>
       <button type="button" class="btn btn-icon" id="lib-close" title="Close">✕</button>
@@ -97,13 +98,17 @@
     <div class="lib-head">
       <div>
         <h2 id="vm-title">Voices</h2>
-        <p class="muted small">Rename or remove voices for this group only. Your ElevenLabs account and other groups don’t change.</p>
+        <p class="muted small">Your cast is the voices you’ve named for this group’s characters. Changes apply to this group only.</p>
       </div>
       <button type="button" class="btn btn-icon" id="vm-close" title="Close">✕</button>
     </div>
+    <div class="tabs vm-tabs">
+      <button type="button" class="tab" data-vmtab="cast">Cast <span class="vm-n" id="vm-n-cast"></span></button>
+      <button type="button" class="tab" data-vmtab="all">All voices <span class="vm-n" id="vm-n-all"></span></button>
+    </div>
     <div class="vm-filters">
       <input type="text" id="vm-q" placeholder="Search voices…">
-      <label class="check small"><input type="checkbox" id="vm-hidden"> Show removed voices <span id="vm-hidden-n"></span></label>
+      <label class="check small" id="vm-hidden-wrap"><input type="checkbox" id="vm-hidden"> Show removed voices <span id="vm-hidden-n"></span></label>
       <span class="spacer"></span>
       <button type="button" class="btn btn-sm" id="vm-find">＋ Find more voices</button>
     </div>
@@ -124,6 +129,6 @@
   </dialog>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

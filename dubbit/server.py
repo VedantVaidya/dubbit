@@ -110,23 +110,39 @@ def voices(refresh: bool = False):
 
 
 @app.get("/api/library")
-def library(search: str = "", language: str = "hi", gender: str = "", age: str = "", page: int = 0):
+def library(search: str = "", language: str = "hi", gender: str = "", age: str = "", page: int = 0,
+            group: str = ""):
     try:
-        return el.search_library(search, language, gender, age, page)
+        d = el.search_library(search, language, gender, age, page)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(502, str(e))
+    if group and groups.exists(group):  # mark voices already in this group's cast
+        names = groups.get(group).get("names", {})
+        used = characters.used_voices(group)
+        for v in d["voices"]:
+            v["cast_name"] = names.get(v["voice_id"]) or " / ".join(used.get(v["voice_id"], [])) or ""
+    return d
 
 
 class AddVoice(BaseModel):
     public_owner_id: str
     voice_id: str
     name: str
+    group: str = ""        # with character: also put it in this group's cast
+    character: str = ""
 
 
 @app.post("/api/library/add")
 def library_add(body: AddVoice):
     try:
-        return el.add_library_voice(body.public_owner_id, body.voice_id, body.name)
+        if body.voice_id in {v["voice_id"] for v in el.list_voices()}:  # already in your account: no slot used
+            v = next(v for v in el.list_voices() if v["voice_id"] == body.voice_id)
+        else:
+            v = el.add_library_voice(body.public_owner_id, body.voice_id, body.name)
+        if body.group and body.character.strip():
+            _group(body.group)
+            groups.set_voice(body.group, v["voice_id"], name=body.character.strip(), hidden=False)
+        return v
     except el.ElevenLabsError as e:
         msg = str(e)
         if "voice_limit" in msg or "limit" in msg.lower():

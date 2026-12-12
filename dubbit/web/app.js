@@ -518,50 +518,76 @@ function syncVoiceOptions() {
   $$(".c-voice").forEach((sel) => {
     const cur = sel.value;
     const keep = [...sel.options].find((o) => o.value === cur);
-    const list = S.voices.map((v) => [v.voice_id, voiceLabel(v)]);
-    if (cur && !list.some(([id]) => id === cur)) list.push([cur, keep ? keep.textContent : cur]);
-    sel.innerHTML = `<option value="">Choose a Hindi voice…</option>` +
-      list.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join("");
+    const opt = (id, label) => `<option value="${esc(id)}">${esc(label)}</option>`;
+    const cast = S.voices.filter(inCast), rest = S.voices.filter((v) => !inCast(v));
+    const missing = cur && !S.voices.some((v) => v.voice_id === cur) ? opt(cur, keep ? keep.textContent : cur) : "";
+    sel.innerHTML = `<option value="">Choose a Hindi voice…</option>${missing}` +
+      (cast.length ? `<optgroup label="Cast">${cast.map((v) => opt(v.voice_id, voiceLabel(v))).join("")}</optgroup>` : "") +
+      `<optgroup label="${cast.length ? "All voices" : "Voices"}">${rest.map((v) => opt(v.voice_id, voiceLabel(v))).join("")}</optgroup>`;
     sel.value = cur;
   });
 }
 
 /* voice manager: rename / remove voices for one group */
-const VM = { gid: null };
-async function openVoices(gid, name) {
+const VM = { gid: null, tab: "cast" };
+// "in the cast" = you gave the voice a name in this group, or a character uses it
+const inCast = (v) => !v.hidden && (v.renamed || (v.used_by || []).length > 0);
+// the name a cast voice goes by: your name for it, else the character(s) using it
+const castName = (v) => v.renamed ? v.name : ((v.used_by || []).join(" / ") || v.name);
+async function openVoices(gid, name, tab = null) {
   stopAudio();
-  VM.gid = gid;
+  VM.gid = gid; VM.name = name;
   $("#vm-title").textContent = `Voices for ${name}`;
   $("#vm-q").value = ""; $("#vm-hidden").checked = false;
   $("#vm-list").innerHTML = `<p class="muted">Loading…</p>`;
+  VM.tab = tab;
   $("#voices-dialog").showModal();
   await loadVM();
 }
 async function loadVM() {
   try { VM.all = await api(`/api/groups/${encodeURIComponent(VM.gid)}/voices?all=true`); }
   catch (e) { $("#vm-list").innerHTML = `<p class="error">${esc(e.message)}</p>`; return; }
+  if (!VM.tab) VM.tab = VM.all.some(inCast) ? "cast" : "all";
   drawVM();
 }
 function drawVM() {
-  const q = $("#vm-q").value.trim().toLowerCase(), showHidden = $("#vm-hidden").checked;
+  const cast = VM.tab === "cast";
+  $$("#voices-dialog [data-vmtab]").forEach((b) => b.classList.toggle("active", b.dataset.vmtab === VM.tab));
+  $("#vm-n-cast").textContent = VM.all.filter(inCast).length;
+  $("#vm-n-all").textContent = VM.all.filter((v) => !v.hidden).length;
+  $("#vm-hidden-wrap").hidden = cast;
+  const q = $("#vm-q").value.trim().toLowerCase(), showHidden = !cast && $("#vm-hidden").checked;
   const nHidden = VM.all.filter((v) => v.hidden).length;
   $("#vm-hidden-n").textContent = nHidden ? `(${nHidden})` : "";
-  const rows = VM.all.filter((v) => (showHidden || !v.hidden) &&
-    (!q || `${v.name} ${v.original_name} ${JSON.stringify(v.labels || {})}`.toLowerCase().includes(q)));
+  const rows = VM.all.filter((v) => (cast ? inCast(v) : (showHidden || !v.hidden)) &&
+    (!q || `${v.name} ${v.original_name} ${(v.used_by || []).join(" ")} ${JSON.stringify(v.labels || {})}`.toLowerCase().includes(q)));
+  const orig = (v) => v.original_name.split(" - ")[0];
   $("#vm-list").innerHTML = rows.map((v) => {
     const l = v.labels || {};
     const tags = [l.gender, l.age && String(l.age).replace("_", " "), l.accent].filter(Boolean).join(" · ");
+    const used = v.used_by.length ? `<span class="used">Used by ${esc(v.used_by.join(", "))}</span>` : "";
+    const locked = v.used_by.length ? `disabled title="Give ${esc(v.used_by.join(", "))} another voice first"` : "";
+    let main, action;
+    if (cast) {
+      // the cast: edit the character name; the ElevenLabs voice is shown underneath
+      main = `<input type="text" class="vm-name" value="${esc(castName(v))}" placeholder="Character name, e.g. Trevor">
+        <div class="tags">Voice: ${esc(orig(v))}${tags ? ` · ${esc(tags)}` : ""} ${used}</div>`;
+      action = v.renamed ? `<button class="btn btn-sm btn-ghost vm-uncast" ${locked}>Remove from cast</button>` : "";
+    } else {
+      main = `<div class="vm-title">${esc(orig(v))}${inCast(v) ? ` <span class="incast">In cast${v.renamed ? ` as ${esc(v.name)}` : ""}</span>` : ""}</div>
+        <div class="tags">${esc(tags)} ${used}</div>`;
+      action = v.hidden ? `<button class="btn btn-sm vm-restore">Restore</button>`
+        : `${inCast(v) ? "" : `<button class="btn btn-sm vm-addcast">＋ Add to cast</button>`}
+           <button class="btn btn-sm btn-ghost btn-del vm-remove" ${locked}>Remove</button>`;
+    }
     return `
     <div class="vm-row ${v.hidden ? "is-hidden" : ""}" data-id="${esc(v.voice_id)}">
       <button class="btn btn-icon vm-play" title="Listen" ${v.preview_url ? "" : "disabled"}>▶</button>
-      <div>
-        <input type="text" class="vm-name" value="${esc(v.name)}" placeholder="${esc(v.original_name)}" ${v.hidden ? "disabled" : ""}>
-        <div class="tags">${esc(tags)}${v.renamed ? ` · ElevenLabs name: ${esc(v.original_name.split(" - ")[0])} · <a class="vm-reset">use that</a>` : ""}
-          ${v.used_by.length ? `<span class="used">Used by ${esc(v.used_by.join(", "))}</span>` : ""}</div>
-      </div>
-      ${v.hidden ? `<button class="btn btn-sm vm-restore">Restore</button>`
-        : `<button class="btn btn-sm btn-ghost btn-del vm-remove" ${v.used_by.length ? `disabled title="Give ${esc(v.used_by.join(", "))} another voice first"` : ""}>Remove</button>`}
-    </div>`; }).join("") || `<p class="muted">No voices match.</p>`;
+      <div>${main}</div>
+      <div class="vm-actions">${action}</div>
+    </div>`; }).join("") || (cast && !q
+      ? `<div class="vm-empty"><p><b>No cast yet.</b></p><p class="muted">Go to <b>All voices</b>, listen, and click <b>＋ Add to cast</b> to give a voice a character’s name, e.g. “Michael”.</p></div>`
+      : `<p class="muted">No voices match.</p>`);
 }
 async function setGroupVoice(id, body) {
   await api(`/api/groups/${encodeURIComponent(VM.gid)}/voices/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
@@ -574,7 +600,14 @@ $("#vm-list").addEventListener("click", async (e) => {
     if (e.target.closest(".vm-play")) return playUrl(v.preview_url, e.target.closest(".vm-play"));
     if (e.target.closest(".vm-remove")) { stopAudio(); await setGroupVoice(v.voice_id, { hidden: true }); toast(`${v.name} removed from this group`); }
     if (e.target.closest(".vm-restore")) { await setGroupVoice(v.voice_id, { hidden: false }); toast(`${v.name} is back`); }
-    if (e.target.closest(".vm-reset")) { await setGroupVoice(v.voice_id, { name: "" }); toast("Name reset"); }
+    if (e.target.closest(".vm-uncast")) { await setGroupVoice(v.voice_id, { name: "" }); toast(`${v.original_name.split(" - ")[0]} moved back to All voices`); }
+    if (e.target.closest(".vm-addcast")) {
+      stopAudio();
+      const name = await ask({ title: "Add to cast", text: `Which character will ${v.original_name.split(" - ")[0]} play? This name shows in this group’s voice lists.`, value: "", ok: "Add to cast" });
+      if (!name || !name.trim()) return;
+      await setGroupVoice(v.voice_id, { name: name.trim() });
+      toast(`${name.trim()} added to the cast`);
+    }
   } catch (err) { toast(err.message, 5000); }
 });
 $("#vm-list").addEventListener("change", async (e) => {
@@ -582,14 +615,16 @@ $("#vm-list").addEventListener("change", async (e) => {
   const id = e.target.closest(".vm-row").dataset.id;
   const v = VM.all.find((x) => x.voice_id === id);
   const name = e.target.value.trim();
-  if (name === v.name) return;
+  if (name === castName(v)) return;
+  if (!name) { e.target.value = v.name; return; }
   try { await setGroupVoice(id, { name: name === v.original_name ? "" : name }); toast("Renamed"); }
   catch (err) { toast(err.message); }
 });
 $("#vm-list").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.classList.contains("vm-name")) e.target.blur(); });
 $("#vm-q").addEventListener("input", drawVM);
+$$("#voices-dialog [data-vmtab]").forEach((b) => b.addEventListener("click", () => { stopAudio(); VM.tab = b.dataset.vmtab; drawVM(); }));
 $("#vm-hidden").addEventListener("change", drawVM);
-$("#vm-find").addEventListener("click", () => { $("#voices-dialog").close(); openLibrary(); });
+$("#vm-find").addEventListener("click", () => { $("#voices-dialog").close(); openLibrary(VM.gid, true, VM.name); });
 $("#vm-close").addEventListener("click", () => $("#voices-dialog").close());
 $("#voices-dialog").addEventListener("close", async () => {
   stopAudio();
@@ -616,16 +651,29 @@ function ask({ title, text = "", value = null, ok = "OK", danger = false }) {
 }
 
 /* ------------------------------------------------------------------ voice library */
-const LIB = { page: 0, t: null };
-function openLibrary() {
+const LIB = { page: 0, t: null, gid: null, back: false, changed: false };
+// gid: the group whose cast "Add to cast" fills; back: opened from the Voices window
+function openLibrary(gid = S.job?.group, back = false, gname = "") {
   stopAudio();
+  LIB.gid = gid || null; LIB.back = back; LIB.changed = false;
+  $("#lib-back").hidden = !back;
+  LIB.gname = gname || S.groups?.find?.((x) => x.id === LIB.gid)?.name || S.job?.group_name || "";
+  $("#lib-title").textContent = LIB.gname ? `Find more voices for ${LIB.gname}` : "Find more voices";
   $("#lib-dialog").showModal();
   loadLibrary(true);
+}
+function libAction(v) {
+  if (v.cast_name) return `<span class="incast">In cast as ${esc(v.cast_name)}</span>`;
+  const data = `data-owner="${esc(v.public_owner_id)}" data-id="${esc(v.voice_id)}" data-name="${esc(v.name)}"`;
+  const cast = LIB.gid ? `<button class="btn btn-sm btn-primary l-cast" ${data}>＋ Add to cast</button>` : "";
+  const list = v.added ? `<button class="btn btn-sm btn-added" disabled>✓ In your list</button>`
+    : `<button class="btn btn-sm btn-ghost l-add" ${data} title="Add to your voice list without naming it">Just add</button>`;
+  return cast + list;
 }
 async function loadLibrary(reset) {
   if (reset) { LIB.page = 0; $("#lib-list").innerHTML = `<p class="muted">Loading…</p>`; }
   const q = new URLSearchParams({ search: $("#lib-q").value.trim(), language: $("#lib-lang").value,
-    gender: $("#lib-gender").value, age: $("#lib-age").value, page: LIB.page });
+    gender: $("#lib-gender").value, age: $("#lib-age").value, page: LIB.page, group: LIB.gid || "" });
   try {
     const d = await api(`/api/library?${q}`);
     const html = d.voices.map((v) => `
@@ -636,8 +684,7 @@ async function loadLibrary(reset) {
           <div class="tags">${esc([v.gender, v.age && v.age.replace("_", " "), v.accent, v.language].filter(Boolean).join(" · "))}${v.users ? ` · used by ${fmtNum(v.users)}` : ""}</div>
           <div class="desc">${esc(v.description)}</div>
         </div>
-        ${v.added ? `<button class="btn btn-sm btn-added" disabled>✓ In your list</button>`
-          : `<button class="btn btn-sm l-add" data-owner="${esc(v.public_owner_id)}" data-id="${esc(v.voice_id)}" data-name="${esc(v.name)}">＋ Add</button>`}
+        <div class="lib-actions">${libAction(v)}</div>
       </div>`).join("");
     if (reset) $("#lib-list").innerHTML = html || `<p class="muted">No voices match. Try another search.</p>`;
     else $("#lib-list").insertAdjacentHTML("beforeend", html);
@@ -647,21 +694,36 @@ async function loadLibrary(reset) {
 $("#lib-list").addEventListener("click", async (e) => {
   const play = e.target.closest(".l-play");
   if (play) { if (play.dataset.url) playUrl(play.dataset.url, play); return; }
-  const add = e.target.closest(".l-add");
+  const add = e.target.closest(".l-add, .l-cast");
   if (!add) return;
-  add.disabled = true; add.textContent = "Adding…";
+  const short = add.dataset.name.split(" - ")[0];
+  let character = "";
+  if (add.classList.contains("l-cast")) {
+    stopAudio();
+    character = await ask({ title: "Add to cast", text: `Which character will ${short} play? This is the name you’ll see in this group’s voice lists.`, value: "", ok: "Add to cast" });
+    if (!character) return;
+  }
+  const box = add.closest(".lib-actions"), before = box.innerHTML;
+  box.innerHTML = `<span class="muted small">Adding…</span>`;
   try {
     const v = await api("/api/library/add", { method: "POST",
-      body: JSON.stringify({ public_owner_id: add.dataset.owner, voice_id: add.dataset.id, name: add.dataset.name }) });
+      body: JSON.stringify({ public_owner_id: add.dataset.owner, voice_id: add.dataset.id, name: add.dataset.name,
+                             group: character ? LIB.gid : "", character }) });
+    LIB.changed = true;
     if (S.job) { await loadGroupVoices(S.job.group); syncVoiceOptions(); }
-    add.textContent = "✓ Added"; add.classList.add("btn-added");
-    toast(`${v.name || add.dataset.name} added. Pick it in a speaker’s voice list.`);
-  } catch (err) { toast(err.message, 5000); add.disabled = false; add.textContent = "＋ Add"; }
+    box.innerHTML = character ? `<span class="incast">In cast as ${esc(character)}</span>`
+      : `<button class="btn btn-sm btn-added" disabled>✓ In your list</button>`;
+    toast(character ? `${short} added to the cast as ${character}` : `${v.name || short} added to your voice list`);
+  } catch (err) { toast(err.message, 5000); box.innerHTML = before; }
 });
 $("#lib-q").addEventListener("input", () => { clearTimeout(LIB.t); LIB.t = setTimeout(() => loadLibrary(true), 400); });
 ["#lib-lang", "#lib-gender", "#lib-age"].forEach((s) => $(s).addEventListener("change", () => loadLibrary(true)));
 $("#lib-more").addEventListener("click", () => { LIB.page += 1; loadLibrary(false); });
 $("#lib-close").addEventListener("click", () => { stopAudio(); $("#lib-dialog").close(); });
+$("#lib-back").addEventListener("click", () => {
+  stopAudio(); $("#lib-dialog").close();
+  openVoices(LIB.gid, LIB.gname || "this group", LIB.changed ? "cast" : null);
+});
 $("#lib-dialog").addEventListener("close", stopAudio);
 
 /* ------------------------------------------------------------------ delete */
@@ -761,10 +823,17 @@ function drawTimeline(t) {
 }
 
 /* ------------------------------------------------------------------ cast */
+// dropdown options: the group's cast first, then every other voice
+function voiceOptions(voices, selected) {
+  const opt = (v) => `<option value="${esc(v.voice_id)}" ${v.voice_id === selected ? "selected" : ""}>${esc(voiceLabel(v))}</option>`;
+  const cast = voices.filter(inCast), rest = voices.filter((v) => !inCast(v));
+  if (!cast.length) return rest.map(opt).join("");
+  return `<optgroup label="Cast">${cast.map(opt).join("")}</optgroup><optgroup label="All voices">${rest.map(opt).join("")}</optgroup>`;
+}
 function voiceLabel(v) {
   const l = v.labels || {};
   const bits = [l.gender, l.age && String(l.age).replace("_", " "), l.accent].filter(Boolean).join(", ");
-  const name = v.renamed ? `${v.name} (${v.original_name.split(" - ")[0]})` : v.name.split(" - ")[0];
+  const name = inCast(v) ? `${castName(v)} (${v.original_name.split(" - ")[0]})` : v.name.split(" - ")[0];
   return `${name}${bits ? ` — ${bits}` : ""}`;
 }
 function renderCast() {
@@ -804,7 +873,7 @@ function renderCast() {
         <div class="row">
           <select class="c-voice" ${keep ? "disabled" : ""}>
             <option value="">Choose a Hindi voice…</option>
-            ${voices.map((v) => `<option value="${esc(v.voice_id)}" ${v.voice_id === s.voice_id ? "selected" : ""}>${esc(voiceLabel(v))}</option>`).join("")}
+            ${voiceOptions(voices, s.voice_id)}
           </select>
           <button class="btn btn-icon c-preview" title="Preview voice">▶</button>
         </div>
@@ -853,7 +922,7 @@ function renderCast() {
   }
   updateCastBar();
 
-  $("#voices-find").addEventListener("click", openLibrary);
+  $("#voices-find").addEventListener("click", () => openLibrary(S.job.group));
   $("#voices-manage").addEventListener("click", () => openVoices(j.group, j.group_name));
   $("#voices-refresh").addEventListener("click", async (e) => {
     e.currentTarget.disabled = true;
