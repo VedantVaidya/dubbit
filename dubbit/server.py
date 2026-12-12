@@ -8,11 +8,12 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import audio, characters, elevenlabs as el, pipeline
+from . import audio, characters, elevenlabs as el, groups, pipeline
 from .audio import SR
 from .config import settings
 from .job import EMOTIONS, KEEP_ORIGINAL, Job
@@ -62,12 +63,13 @@ def _summary(job: Job) -> dict:
     if status == "running" and not _running(job.id):
         status = "stopped"  # the app was restarted mid-run
     pending = status in ("done", "stopped") and "mix" not in st.done_steps and bool(st.output)
-    return {"id": st.id, "name": Path(st.video).stem, "status": status, "message": st.message,
+    return {"id": st.id, "name": st.title or Path(st.video).stem, "status": status, "message": st.message,
             "step": st.step, "progress": st.progress, "done_steps": st.done_steps,
             "duration": st.duration, "created": st.created, "updated": st.updated,
             "has_output": bool(st.output and Path(st.output).exists()),
             "has_thumb": job.thumbnail.exists(), "pending_changes": pending,
-            "youtube_id": st.youtube_id}
+            "youtube_id": st.youtube_id, "group": st.group,
+            "group_name": groups.load_all().get(st.group, {}).get("name", "")}
 
 
 # ------------------------------------------------------------------ app info
@@ -83,7 +85,11 @@ def _subscription() -> dict:
 
 @app.get("/api/info")
 def info():
-    out = {"mock_elevenlabs": settings.mock_elevenlabs, "mock_claude": settings.mock_claude, "claude_backend": settings.claude_backend,
+    from . import youtube
+    connected = youtube.connected()
+    out = {"youtube_configured": youtube.configured(), "youtube_connected": connected,
+           "youtube_channel": youtube.channel() if connected else None,
+           "mock_elevenlabs": settings.mock_elevenlabs, "mock_claude": settings.mock_claude, "claude_backend": settings.claude_backend,
            "tts_model": settings.tts_model, "credit_cap": settings.max_credits_per_run,
            "emotions": EMOTIONS, "keep_original": KEEP_ORIGINAL}
     try:
@@ -129,10 +135,120 @@ def library_add(body: AddVoice):
         raise HTTPException(400, msg)
 
 
-@app.get("/api/characters")
-def get_characters():
+# ------------------------------------------------------------------ project groups
+def _group(gid: str) -> dict:
+    g = groups.load_all().get(gid)
+    if g is None:
+        raise HTTPException(404, "No such group")
+    return g
+
+
+@app.get("/api/groups")
+def list_groups():
+    jobs = Job.all()
+    out = []
+    for gid, g in groups.load_all().items():
+        out.append({"id": gid, "name": g["name"], "created": g.get("created", 0),
+                    "projects": sum(1 for j in jobs if j.state.group == gid),
+                    "characters": len(characters.load(gid)), "hidden_voices": len(g.get("hidden", [])),
+                    "sort": groups.sort_key(gid, g)})
+    return sorted(out, key=lambda g: g["sort"])
+
+
+class OrderReq(BaseModel):
+    ids: list[str]
+
+
+@app.put("/api/groups-order")
+def order_groups(req: OrderReq):
+    groups.reorder(req.ids)
+    return {"ok": True}
+
+
+@app.put("/api/groups/{gid}/order")
+def order_projects(gid: str, req: OrderReq):
+    _group(gid)
+    for i, jid in enumerate(req.ids):
+        try:
+            j = Job(jid)
+        except FileNotFoundError:
+            continue
+        if j.state.group == gid:
+            j.state.order = i
+            j.save()
+    return {"ok": True}
+
+
+class GroupReq(BaseModel):
+    name: str
+
+
+@app.post("/api/groups")
+def create_group(req: GroupReq):
+    try:
+        gid = groups.create(req.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"id": gid, "name": req.name.strip()}
+
+
+@app.patch("/api/groups/{gid}")
+def rename_group(gid: str, req: GroupReq):
+    _group(gid)
+    try:
+        groups.rename(gid, req.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.delete("/api/groups/{gid}")
+def delete_group(gid: str):
+    _group(gid)
+    n = sum(1 for j in Job.all() if j.state.group == gid)
+    if n:
+        raise HTTPException(409, f"This group still has {n} project{'s' if n > 1 else ''}. Delete them first.")
+    try:
+        groups.delete(gid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/groups/{gid}/voices")
+def group_voices(gid: str, all: bool = False, refresh: bool = False):
+    _group(gid)
+    try:
+        account = el.list_voices(refresh=refresh)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, str(e))
+    used = characters.used_voices(gid)
+    return [{**v, "used_by": used.get(v["voice_id"], [])}
+            for v in groups.voices(gid, account, include_hidden=all)]
+
+
+class GroupVoiceReq(BaseModel):
+    name: str | None = None      # "" = back to the ElevenLabs name
+    hidden: bool | None = None
+
+
+@app.patch("/api/groups/{gid}/voices/{voice_id}")
+def set_group_voice(gid: str, voice_id: str, req: GroupVoiceReq):
+    _group(gid)
+    if req.hidden:
+        users = characters.used_voices(gid).get(voice_id)
+        if users:
+            raise HTTPException(409, f"{', '.join(users)} {'uses' if len(users) == 1 else 'use'} this voice. "
+                                     "Give them another voice first.")
+    groups.set_voice(gid, voice_id, name=req.name, hidden=req.hidden)
+    return {"ok": True}
+
+
+@app.get("/api/groups/{gid}/characters")
+def get_characters(gid: str):
+    _group(gid)
     return [{"name": n, "voice_id": c.get("voice_id"), "voice_name": c.get("voice_name")}
-            for n, c in characters.load().items()]
+            for n, c in characters.load(gid).items()]
 
 
 # ------------------------------------------------------------------ projects
@@ -143,7 +259,15 @@ def list_jobs():
 
 @app.post("/api/jobs")
 async def create_job(file: UploadFile | None = File(None), path: str = Form(""),
-                     context: str = Form(""), upload: bool = Form(False)):
+                     context: str = Form(""), upload: bool = Form(False),
+                     group: str = Form(""), new_group: str = Form("")):
+    if new_group.strip():
+        try:
+            group = groups.find(new_group) or groups.create(new_group)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    elif group and not groups.exists(group):
+        raise HTTPException(400, "That group no longer exists")
     if file is not None and file.filename:
         dest = settings.inbox_dir / Path(file.filename).name
         with open(dest, "wb") as f:
@@ -155,7 +279,7 @@ async def create_job(file: UploadFile | None = File(None), path: str = Form(""),
             raise HTTPException(400, f"File not found: {src}")
     else:
         raise HTTPException(400, "Choose a video file")
-    job = Job.create(src, context=context.strip())
+    job = Job.create(src, context=context.strip(), group=group or None)
     _start(job, upload=upload)
     return _summary(job)
 
@@ -163,13 +287,14 @@ async def create_job(file: UploadFile | None = File(None), path: str = Form(""),
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     job = _job(job_id)
-    lib = characters.load()
+    lib = characters.load(job.state.group)
     speakers = []
     for spk, info in job.state.speakers.items():
         ch = info.get("character")
         speakers.append({"id": spk, **info,
                          "voice_id": lib.get(ch or "", {}).get("voice_id"),
-                         "voice_name": lib.get(ch or "", {}).get("voice_name")})
+                         "voice_name": groups.voice_name(job.state.group, lib.get(ch or "", {}).get("voice_id") or "",
+                                                         lib.get(ch or "", {}).get("voice_name"))})
     segs = []
     for s in job.load_segments():
         d = asdict(s)
@@ -187,6 +312,22 @@ def get_job(job_id: str):
 
 class RunReq(BaseModel):
     approve: bool = False
+
+
+class RenameReq(BaseModel):
+    name: str
+
+
+@app.patch("/api/jobs/{job_id}")
+def rename_job(job_id: str, req: RenameReq):
+    job = _job(job_id)
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(400, "Give the project a name")
+    job.reload()
+    job.state.title = name[:120]
+    job.save()
+    return _summary(job)
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -228,7 +369,7 @@ def set_speaker(job_id: str, spk: str, req: SpeakerReq):
     job = _job(job_id)
     if _running(job_id):
         raise HTTPException(409, "Wait until the current step finishes")
-    if req.character != KEEP_ORIGINAL and not req.voice_id and not characters.voice_for(req.character):
+    if req.character != KEEP_ORIGINAL and not req.voice_id and not characters.voice_for(job.state.group, req.character):
         raise HTTPException(400, f"Choose a voice for {req.character}")
     try:
         pipeline.assign_speaker(job, spk, req.character, req.voice_id)
@@ -254,9 +395,7 @@ def edit_line(job_id: str, sid: int, req: LineReq):
     return {"ok": True}
 
 
-@app.post("/api/jobs/{job_id}/youtube")
-def youtube_upload(job_id: str):
-    job = _job(job_id)
+def _start_upload(job: Job) -> None:
     from . import youtube
 
     def work():
@@ -266,8 +405,55 @@ def youtube_upload(job_id: str):
             job.state.log.append(f"YouTube upload failed: {e}")
             job.save()
 
+    job.state.log.append("Uploading to YouTube…")
+    job.save()
     threading.Thread(target=work, daemon=True).start()
+
+
+@app.post("/api/jobs/{job_id}/youtube")
+def youtube_upload(job_id: str):
+    from . import youtube
+    job = _job(job_id)
+    if not youtube.configured():
+        raise HTTPException(400, "Add your Google OAuth client file at secrets/client_secret.json first (see README).")
+    if not youtube.connected():
+        raise HTTPException(401, "Connect your YouTube account first.")
+    _start_upload(job)
     return {"ok": True}
+
+
+@app.post("/api/youtube/disconnect")
+def youtube_disconnect():
+    from . import youtube
+    youtube.disconnect()
+    return {"ok": True}
+
+
+@app.get("/youtube/connect")
+def youtube_connect(request: Request, job: str = ""):
+    """Opens Google's sign-in in this browser tab; Google sends you back to the app."""
+    from . import youtube
+    redirect = f"http://localhost:{request.url.port or 80}/"
+    try:
+        url, state = youtube.login_url(redirect)
+    except FileNotFoundError as e:
+        return HTMLResponse(_page("YouTube isn’t set up yet", str(e)), status_code=400)
+    _yt_after[state] = job
+    return RedirectResponse(url)
+
+
+_yt_after: dict[str, str] = {}
+
+
+def _page(title: str, text: str, link: str = "") -> str:
+    from html import escape
+    back = f'<p><a href="{escape(link)}">Back to dubbit</a></p>' if link else ""
+    return (f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{escape(title)}</title>'
+            f'<link rel="icon" href="/static/logo.svg"><style>body{{font:16px -apple-system,sans-serif;'
+            f'background:#f5f5f2;display:grid;place-items:center;height:90vh;margin:0}}div{{background:#fff;'
+            f'border:1px solid #e4e3de;border-radius:14px;padding:28px 32px;max-width:460px}}h1{{font-size:20px;'
+            f'margin:0 0 8px}}p{{color:#6e6d72}}a{{color:#e8590c}}</style></head><body><div><h1>{escape(title)}</h1>'
+            f'<p>{escape(text)}</p>{back}</div></body></html>')
 
 
 # ------------------------------------------------------------------ media
@@ -333,7 +519,28 @@ def media_line(job_id: str, sid: int, which: str):
 
 # ------------------------------------------------------------------ UI
 @app.get("/")
-def index():
+def index(request: Request, code: str = "", state: str = "", error: str = ""):
+    if state and (code or error):  # coming back from Google's sign-in page
+        from . import youtube
+        job_id = _yt_after.pop(state, "")
+        home = f"http://127.0.0.1:{request.url.port or 80}/" + (f"#/p/{job_id}" if job_id else "")
+        if error:
+            return HTMLResponse(_page("YouTube not connected", "You cancelled the Google sign-in. Nothing was uploaded.", home))
+        try:
+            youtube.finish_login(state, code)
+        except Exception as e:  # noqa: BLE001
+            return HTMLResponse(_page("YouTube not connected", str(e), home), status_code=400)
+        if job_id:
+            try:
+                _start_upload(Job(job_id))
+            except FileNotFoundError:
+                job_id = ""
+        ch = (youtube.channel() or {}).get("title")
+        where = f" to {ch}" if ch else ""
+        return HTMLResponse(_page("YouTube connected" + (f": {ch}" if ch else ""),
+                                  f"Your video is uploading{where} as private. You can close this tab; progress "
+                                  "shows in the project’s Log tab." if job_id else
+                                  f"Uploads will go{where or ' to this channel'}. You can close this tab.", home))
     return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
 
 

@@ -10,6 +10,7 @@ are locked to private. You can switch them to public in YouTube Studio.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -17,7 +18,9 @@ from pydantic import BaseModel
 from .config import settings
 from .job import Job
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+# upload videos + read which channel you signed in with (to show its name)
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
+          "https://www.googleapis.com/auth/youtube.readonly"]
 
 
 class Metadata(BaseModel):
@@ -26,22 +29,123 @@ class Metadata(BaseModel):
     tags: list[str]
 
 
-def _credentials():
+class NeedsLogin(Exception):
+    """No saved YouTube sign-in yet (or it expired)."""
+
+
+SECRET = settings.secrets_dir / "client_secret.json"
+TOKEN = settings.secrets_dir / "youtube_token.json"
+CHANNEL = settings.secrets_dir / "youtube_channel.json"
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+
+def configured() -> bool:
+    return SECRET.exists()
+
+
+def _saved():
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
+    if not TOKEN.exists():
+        return None
+    creds = Credentials.from_authorized_user_file(str(TOKEN))  # keep the scopes it was granted
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+        except Exception:  # noqa: BLE001 - revoked or expired (testing-mode tokens last 7 days)
+            return None
+        TOKEN.write_text(creds.to_json())
+    return creds if creds.valid else None
 
-    secret = settings.secrets_dir / "client_secret.json"
-    token = settings.secrets_dir / "youtube_token.json"
-    creds = Credentials.from_authorized_user_file(str(token), SCOPES) if token.exists() else None
-    if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-    if not creds or not creds.valid:
-        if not secret.exists():
-            raise FileNotFoundError(f"Put your Google OAuth client file at {secret} (see README).")
-        creds = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES).run_local_server(port=0)
-    token.write_text(creds.to_json())
+
+def connected() -> bool:
+    try:
+        return _saved() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _credentials(interactive: bool = False):
+    creds = _saved()
+    if creds:
+        return creds
+    if not SECRET.exists():
+        raise FileNotFoundError(f"Put your Google OAuth client file at {SECRET} (see README).")
+    if not interactive:
+        raise NeedsLogin("Connect your YouTube account first.")
+    from google_auth_oauthlib.flow import InstalledAppFlow  # terminal: opens your default browser
+    creds = InstalledAppFlow.from_client_secrets_file(str(SECRET), SCOPES).run_local_server(port=0)
+    TOKEN.write_text(creds.to_json())
     return creds
+
+
+# Sign-in from the web app: the Google page opens as a tab of the same browser window
+# (incognito included) and comes back to the app, which saves the token.
+_pending: dict[str, object] = {}
+
+
+def login_url(redirect_uri: str) -> tuple[str, str]:
+    from google_auth_oauthlib.flow import Flow
+    if not SECRET.exists():
+        raise FileNotFoundError(f"Put your Google OAuth client file at {SECRET} (see README).")
+    flow = Flow.from_client_secrets_file(str(SECRET), SCOPES, redirect_uri=redirect_uri)
+    url, state = flow.authorization_url(access_type="offline", prompt="consent select_account",
+                                        include_granted_scopes="true")
+    _pending[state] = flow
+    return url, state
+
+
+def finish_login(state: str, code: str) -> None:
+    flow = _pending.pop(state, None)
+    if flow is None:
+        raise RuntimeError("This sign-in link has expired. Click Upload to YouTube again.")
+    flow.fetch_token(code=code)
+    TOKEN.write_text(flow.credentials.to_json())
+    CHANNEL.unlink(missing_ok=True)
+    channel(refresh=True)
+
+
+_no_channel: float | None = None
+
+
+def channel(refresh: bool = False) -> dict | None:
+    """The YouTube channel uploads go to: {"id", "title", "thumb"} (None if not connected)."""
+    global _no_channel
+    if CHANNEL.exists() and not refresh:
+        return json.loads(CHANNEL.read_text())
+    stamp = TOKEN.stat().st_mtime if TOKEN.exists() else None
+    if not refresh and stamp is not None and _no_channel == stamp:
+        return None  # already tried with this sign-in
+    creds = _saved()
+    if not creds:
+        return None
+    try:
+        from googleapiclient.discovery import build
+        r = build("youtube", "v3", credentials=creds).channels().list(part="snippet", mine=True).execute()
+        item = (r.get("items") or [None])[0]
+    except Exception:  # noqa: BLE001 - signed in before dubbit asked for the channel name
+        _no_channel = stamp
+        return None
+    if not item:
+        return {"id": "", "title": "(this Google account has no YouTube channel)", "thumb": ""}
+    info = {"id": item["id"], "title": item["snippet"]["title"],
+            "thumb": item["snippet"].get("thumbnails", {}).get("default", {}).get("url", "")}
+    CHANNEL.write_text(json.dumps(info, ensure_ascii=False))
+    return info
+
+
+def disconnect() -> None:
+    """Forget the YouTube sign-in so the next upload asks which account/channel to use."""
+    import requests
+    if TOKEN.exists():
+        try:
+            tok = json.loads(TOKEN.read_text())
+            requests.post("https://oauth2.googleapis.com/revoke",
+                          params={"token": tok.get("refresh_token") or tok.get("token")}, timeout=10)
+        except Exception:  # noqa: BLE001 - forgetting it locally is what matters
+            pass
+    TOKEN.unlink(missing_ok=True)
+    CHANNEL.unlink(missing_ok=True)
 
 
 def make_metadata(job: Job) -> Metadata:
@@ -68,14 +172,14 @@ def make_metadata(job: Job) -> Metadata:
     return meta
 
 
-def upload(job: Job, privacy: str | None = None, log=print) -> str:
+def upload(job: Job, privacy: str | None = None, log=print, interactive: bool = False) -> str:
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
 
     if not job.state.output or not Path(job.state.output).exists():
         raise RuntimeError("This job has no finished video yet.")
     meta = make_metadata(job)
-    yt = build("youtube", "v3", credentials=_credentials())
+    yt = build("youtube", "v3", credentials=_credentials(interactive))
     body = {
         "snippet": {"title": meta.title[:100], "description": meta.description[:4900],
                     "tags": meta.tags, "categoryId": settings.youtube_category,
@@ -92,5 +196,9 @@ def upload(job: Job, privacy: str | None = None, log=print) -> str:
             log(f"Uploading… {int(status.progress() * 100)}%")
     job.state.youtube_id = resp["id"]
     job.save()
+    title = resp.get("snippet", {}).get("channelTitle")
+    if title and not CHANNEL.exists():
+        CHANNEL.write_text(json.dumps({"id": resp["snippet"].get("channelId", ""), "title": title, "thumb": ""},
+                                      ensure_ascii=False))
     log(f"Uploaded: https://youtu.be/{resp['id']}")
     return resp["id"]

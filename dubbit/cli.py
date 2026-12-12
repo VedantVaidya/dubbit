@@ -24,13 +24,25 @@ def _mode_banner() -> None:
         print(f"[{' + '.join(bits)}]")
 
 
+def _group_arg(name: str | None) -> str | None:
+    """--group: an existing group's name or id; a new name creates the group."""
+    from . import groups
+    if not name:
+        return None
+    gid = groups.find(name)
+    if not gid:
+        gid = groups.create(name)
+        print(f"Created group '{name}'")
+    return gid
+
+
 def cmd_run(a) -> int:
-    job = Job.create(Path(a.video), context=a.context or "", job_id=a.name)
+    job = Job.create(Path(a.video), context=a.context or "", job_id=a.name, group=_group_arg(a.group))
     print(f"Job: {job.id}  ({job.dir})")
     status = pipeline.run(job, approve=a.approve)
     if status == "done" and a.upload:
         from . import youtube
-        youtube.upload(job)
+        youtube.upload(job, interactive=True)
     return 0 if status in ("done", "needs_voices", "needs_approval") else 1
 
 
@@ -39,7 +51,7 @@ def cmd_resume(a) -> int:
     status = pipeline.run(job, approve=a.approve)
     if status == "done" and a.upload:
         from . import youtube
-        youtube.upload(job)
+        youtube.upload(job, interactive=True)
     return 0 if status != "error" else 1
 
 
@@ -67,9 +79,19 @@ def cmd_delete(a) -> int:
     return 0
 
 
+def cmd_cleanup(a) -> int:
+    from .job import cleanup_cache
+    r = cleanup_cache(dry_run=a.dry_run)
+    if r.get("skipped"):
+        print(f"Skipped: {r['skipped']}. Try again when it finishes.")
+    else:
+        print(f"{'Would remove' if a.dry_run else 'Removed'} {r['files']} files ({r['bytes'] / 1e6:.1f} MB)")
+    return 0
+
+
 def cmd_speakers(a) -> int:
     job = Job(a.job)
-    lib = characters.load()
+    lib = characters.load(job.state.group)
     for spk, info in job.state.speakers.items():
         ch = info.get("character")
         voice = "(keep original)" if ch == KEEP_ORIGINAL else lib.get(ch or "", {}).get("voice_name")
@@ -92,12 +114,27 @@ def cmd_assign(a) -> int:
 
 
 def cmd_characters(a) -> int:
+    from . import groups
+    gid = groups.find(a.group) if a.group else groups.default_id()
+    if not gid:
+        print(f"No group called '{a.group}'. Groups: " + ", ".join(g["name"] for g in groups.load_all().values()))
+        return 1
+    print(f"Group: {groups.get(gid)['name']}")
     if a.set_voice:
         name, voice = a.set_voice
         vid = el.resolve_voice(voice)
-        characters.upsert(name, voice_id=vid, voice_name=el.voice_name(vid))
-    for name, c in characters.load().items():
+        characters.upsert(gid, name, voice_id=vid, voice_name=el.voice_name(vid))
+    for name, c in characters.load(gid).items():
         print(f"{name:20s} voice={c.get('voice_name') or '-':30s} fingerprints={len(c.get('embeddings', []))}")
+    return 0
+
+
+def cmd_groups(a) -> int:
+    from . import groups
+    jobs = Job.all()
+    for gid, g in groups.load_all().items():
+        n = sum(1 for j in jobs if j.state.group == gid)
+        print(f"{g['name']:25s} id={gid:20s} projects={n:3d} characters={len(characters.load(gid))}")
     return 0
 
 
@@ -125,7 +162,7 @@ def cmd_estimate(a) -> int:
 
 def cmd_upload(a) -> int:
     from . import youtube
-    youtube.upload(Job(a.job), privacy=a.privacy)
+    youtube.upload(Job(a.job), privacy=a.privacy, interactive=True)
     return 0
 
 
@@ -141,12 +178,12 @@ def cmd_watch(a) -> int:
                 if f.stat().st_size != size:  # still copying
                     continue
                 seen.add(f.resolve())
-                job = Job.create(f, context=a.context or "")
+                job = Job.create(f, context=a.context or "", group=_group_arg(a.group))
                 print(f"\n=== {f.name} -> job {job.id}")
                 status = pipeline.run(job)
                 if status == "done" and a.upload:
                     from . import youtube
-                    youtube.upload(job)
+                    youtube.upload(job, interactive=True)
         time.sleep(10)
 
 
@@ -165,6 +202,7 @@ def main(argv=None) -> int:
     r.add_argument("video")
     r.add_argument("--context", help="what the video is, e.g. 'GTA V story mission, Michael and Franklin'")
     r.add_argument("--name", help="job name (default: from file name)")
+    r.add_argument("--group", help="project group, e.g. 'GTA V' (created if new; default: latest group)")
     r.add_argument("--approve", action="store_true", help="allow spending above MAX_CREDITS_PER_RUN")
     r.add_argument("--upload", action="store_true", help="upload to YouTube when finished")
     r.set_defaults(fn=cmd_run)
@@ -184,6 +222,10 @@ def main(argv=None) -> int:
     r.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     r.set_defaults(fn=cmd_delete)
 
+    r = sub.add_parser("cleanup", help="remove cached voice lines/transcripts no project uses")
+    r.add_argument("--dry-run", action="store_true")
+    r.set_defaults(fn=cmd_cleanup)
+
     r = sub.add_parser("speakers", help="show who was detected in a job")
     r.add_argument("job")
     r.set_defaults(fn=cmd_speakers)
@@ -197,7 +239,11 @@ def main(argv=None) -> int:
 
     r = sub.add_parser("characters", help="list the character library")
     r.add_argument("--set-voice", nargs=2, metavar=("CHARACTER", "VOICE"))
+    r.add_argument("--group", help="project group (default: latest group)")
     r.set_defaults(fn=cmd_characters)
+
+    r = sub.add_parser("groups", help="list project groups")
+    r.set_defaults(fn=cmd_groups)
 
     r = sub.add_parser("voices", help="list your ElevenLabs voices (free)")
     r.add_argument("--refresh", action="store_true")
@@ -216,6 +262,7 @@ def main(argv=None) -> int:
 
     r = sub.add_parser("watch", help="auto-process videos dropped into inbox/")
     r.add_argument("--context")
+    r.add_argument("--group", help="project group for new videos (default: latest group)")
     r.add_argument("--upload", action="store_true")
     r.set_defaults(fn=cmd_watch)
 

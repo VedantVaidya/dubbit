@@ -1,6 +1,6 @@
 """Character library: each character keeps the same voice in every video.
 
-library/characters.json
+library/groups/<group>/characters.json (each project group has its own cast)
   {"Franklin": {"voice_id": "...", "voice_name": "...", "embeddings": [[...], ...]}}
 
 A speaker found in a new video is compared against the voice fingerprints
@@ -14,34 +14,44 @@ from functools import lru_cache
 
 import numpy as np
 
+from . import groups
 from .config import settings
 
-LIB = settings.library_dir / "characters.json"
 MAX_EMBEDDINGS = 8
 
 
-def load() -> dict:
-    return json.loads(LIB.read_text()) if LIB.exists() else {}
+def load(group: str) -> dict:
+    p = groups.chars_path(group)
+    return json.loads(p.read_text()) if p.exists() else {}
 
 
-def save(lib: dict) -> None:
-    LIB.write_text(json.dumps(lib, ensure_ascii=False, indent=1))
+def save(group: str, lib: dict) -> None:
+    groups.chars_path(group).write_text(json.dumps(lib, ensure_ascii=False, indent=1))
 
 
-def upsert(name: str, voice_id: str | None = None, voice_name: str | None = None,
+def upsert(group: str, name: str, voice_id: str | None = None, voice_name: str | None = None,
            embedding: list[float] | None = None) -> None:
-    lib = load()
+    lib = load(group)
     c = lib.setdefault(name, {"voice_id": None, "voice_name": None, "embeddings": []})
     if voice_id:
         c["voice_id"] = voice_id
         c["voice_name"] = voice_name or voice_id
     if embedding is not None:
         c["embeddings"] = (c["embeddings"] + [embedding])[-MAX_EMBEDDINGS:]
-    save(lib)
+    save(group, lib)
 
 
-def voice_for(name: str) -> str | None:
-    return load().get(name, {}).get("voice_id")
+def voice_for(group: str, name: str) -> str | None:
+    return load(group).get(name, {}).get("voice_id")
+
+
+def used_voices(group: str) -> dict[str, list[str]]:
+    """voice_id -> characters in this group that use it."""
+    out: dict[str, list[str]] = {}
+    for name, c in load(group).items():
+        if c.get("voice_id"):
+            out.setdefault(c["voice_id"], []).append(name)
+    return out
 
 
 # ------------------------------------------------------------------ fingerprints
@@ -66,12 +76,12 @@ def embed(wav_16k: np.ndarray) -> list[float] | None:
     return enc.embed_utterance(wav).astype(float).tolist()
 
 
-def best_match(embedding: list[float] | None) -> tuple[str | None, float]:
+def best_match(group: str, embedding: list[float] | None) -> tuple[str | None, float]:
     if embedding is None:
         return None, 0.0
     e = np.asarray(embedding)
     best, score = None, 0.0
-    for name, c in load().items():
+    for name, c in load(group).items():
         if not c.get("embeddings"):
             continue
         centroid = np.mean(np.asarray(c["embeddings"]), axis=0)

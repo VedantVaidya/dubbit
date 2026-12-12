@@ -80,6 +80,15 @@ inbox/             drop videos here for `dubbit watch`
 - `TTS_MODEL` — `eleven_v4` (default: acts out emotions like `[angry]`), `eleven_v4_turbo` (half price), `eleven_flash_v2_5` (cheapest, flat).
 - `MAX_SPEEDUP` / `MIN_SPEED` — how far a Hindi line may be sped up or slowed to match the lips (1.25 / 0.82).
 
+## Project groups
+
+Group your videos by game (e.g. "GTA V"). Videos in a group share one cast: Michael keeps the
+same voice in every GTA V video, and speakers are recognised only against that group's characters.
+Each group also has its own voice list: **Voices** (home page) or **Manage voices** (Cast tab) lets
+you rename a voice or remove it from that group's dropdown. Your ElevenLabs account and other groups
+don't change. A new group starts with every voice in your account.
+Terminal: `dubbit run video.mp4 --group "GTA V"` (a new name creates the group), `dubbit groups`.
+
 ## Claude: your plan, not the API
 
 By default (`CLAUDE_BACKEND=cli`) dubbit runs the `claude` terminal command, so script writing,

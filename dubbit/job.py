@@ -71,6 +71,9 @@ class State:
     id: str
     video: str
     context: str = ""
+    group: str = ""   # project group (shared characters and voices)
+    title: str = ""   # name shown in the app (default: the video file name)
+    order: float | None = None  # position in its group (you can drag to reorder)
     status: str = "new"   # new | running | needs_voices | needs_approval | done | error
     message: str = ""
     step: str = ""
@@ -102,7 +105,8 @@ class Job:
 
     # ------------------------------------------------------------ creation
     @classmethod
-    def create(cls, video: Path, context: str = "", job_id: str | None = None) -> "Job":
+    def create(cls, video: Path, context: str = "", job_id: str | None = None,
+               group: str | None = None) -> "Job":
         video = video.expanduser().resolve()
         if not video.exists():
             raise FileNotFoundError(video)
@@ -113,7 +117,9 @@ class Job:
         d = settings.jobs_dir / jid
         d.mkdir(parents=True)
         now = time.time()
-        st = State(id=jid, video=str(video), context=context, created=now, updated=now)
+        from . import groups
+        st = State(id=jid, video=str(video), context=context, group=group or groups.default_id(),
+                   created=now, updated=now)
         (d / "state.json").write_text(json.dumps(asdict(st), ensure_ascii=False, indent=2))
         return cls(jid)
 
@@ -123,10 +129,21 @@ class Job:
         for d in settings.jobs_dir.iterdir():
             if (d / "state.json").exists():
                 jobs.append(Job(d.name))
-        return sorted(jobs, key=lambda j: j.state.created or j.state.updated, reverse=True)
+        # dragged order first; otherwise newest first
+        return sorted(jobs, key=lambda j: j.state.order if j.state.order is not None
+                      else -(j.state.created or j.state.updated))
 
     # ------------------------------------------------------------ persistence
     def save(self) -> None:
+        # A name or order changed elsewhere (the app) while this copy was busy wins.
+        try:
+            disk = json.loads((self.dir / "state.json").read_text())
+            for k in ("title", "order"):
+                if disk.get(k) != self._loaded.get(k) and getattr(self.state, k) == self._loaded.get(k):
+                    setattr(self.state, k, disk.get(k))
+        except (OSError, ValueError, AttributeError):
+            pass
+        self._loaded = {"title": self.state.title, "order": self.state.order}
         self.state.updated = time.time()
         self.state.log = self.state.log[-200:]
         tmp = self.dir / "state.json.tmp"
@@ -136,6 +153,10 @@ class Job:
     def reload(self) -> None:
         raw = json.loads((self.dir / "state.json").read_text())
         self.state = State(**{k: v for k, v in raw.items() if k in _STATE_FIELDS})
+        self._loaded = {"title": self.state.title, "order": self.state.order}
+        from . import groups
+        if not self.state.group or not groups.exists(self.state.group):
+            self.state.group = groups.default_id()  # projects made before groups existed
 
     def set_status(self, status: str, message: str = "") -> None:
         self.state.status = status
@@ -185,8 +206,8 @@ def delete_job(job_id: str) -> list[str]:
     """Delete a project's folder (its audio, script and dubbed video).
 
     Your original video is never touched. A copy that was uploaded through the app
-    (in inbox/) is removed too, unless another project uses it. Recorded voice lines
-    stay in cache/, so dubbing the same video again costs no ElevenLabs credits.
+    (in inbox/) is removed too, unless another project uses it. Cached voice lines and
+    transcripts that no other project uses are removed as well.
     """
     import shutil
     job = Job(job_id)
@@ -197,4 +218,42 @@ def delete_job(job_id: str) -> list[str]:
         if not any(Path(j.state.video).resolve() == video.resolve() for j in Job.all() if j.state.video):
             video.unlink()
             removed.append(str(video))
+    freed = cleanup_cache()
+    if freed.get("files"):
+        removed.append(f"{freed['files']} cached files ({freed['bytes'] / 1e6:.1f} MB)")
     return removed
+
+
+def cleanup_cache(dry_run: bool = False) -> dict:
+    """Remove cached voice lines and transcripts that no remaining project uses
+    (e.g. from deleted projects, or old takes replaced by a rewritten line).
+    Skipped while a project is working, so nothing in use is touched."""
+    import hashlib
+    jobs = Job.all()
+    if any(j.state.status == "running" for j in jobs):
+        return {"skipped": "a project is working", "files": 0, "bytes": 0}
+    keep_tts: set[str] = set()
+    keep_stt: set[str] = set()
+    for j in jobs:
+        for s in j.load_segments():
+            if s.tts_file:
+                keep_tts.add(Path(s.tts_file).stem)
+        t = j.dir / "transcript.json"
+        if t.exists():
+            keep_stt.add(hashlib.sha256(json.dumps(json.loads(t.read_text()), sort_keys=True).encode()).hexdigest())
+    files, size = [], 0
+    for f in (settings.cache_dir / "tts").glob("*"):
+        if f.stem not in keep_tts:
+            files.append(f)
+    for f in (settings.cache_dir / "stt").glob("*.json"):
+        try:
+            h = hashlib.sha256(json.dumps(json.loads(f.read_text()), sort_keys=True).encode()).hexdigest()
+        except ValueError:
+            h = ""
+        if h not in keep_stt:
+            files.append(f)
+    for f in files:
+        size += f.stat().st_size
+        if not dry_run:
+            f.unlink()
+    return {"files": len(files), "bytes": size}

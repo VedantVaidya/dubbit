@@ -4,11 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>dubbit</title>
-  <link rel="stylesheet" href="/static/style.css?v=9">
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/style.css?v=19">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="#/"><span class="logo">द</span> dubbit</a>
+    <a class="brand" href="#/" aria-label="dubbit home"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" class="logo" aria-hidden="true">
+  <rect width="32" height="32" rx="8" fill="#e8590c"/>
+  <g fill="#fff">
+    <rect x="7.5" y="13" width="2.6" height="6" rx="1.3"/>
+    <rect x="12.1" y="9" width="2.6" height="14" rx="1.3"/>
+    <rect x="16.7" y="11" width="2.6" height="10" rx="1.3"/>
+    <rect x="21.3" y="14" width="2.6" height="4" rx="1.3"/>
+  </g>
+</svg><span class="wordmark">dubbit</span></a>
     <div class="topbar-right">
       <span id="mode-chip" class="chip chip-warn" hidden></span>
       <span id="credits-chip" class="chip"></span>
@@ -30,6 +39,12 @@
         <input type="text" id="path-input" placeholder="/Users/you/Videos/mission.mp4">
       </details>
       <label class="field">
+        <span>Project group</span>
+        <select id="group-input"></select>
+        <input type="text" id="new-group-input" placeholder="New group name, e.g. GTA V" hidden>
+        <span class="hint">Videos in the same group share characters and voices.</span>
+      </label>
+      <label class="field">
         <span>What is this video?</span>
         <input type="text" id="context-input" placeholder="GTA V, mission ‘Complications’: Michael, Franklin, Simeon">
         <span class="hint">Helps the translation: game, scene, who is talking.</span>
@@ -49,8 +64,8 @@
       <h2>Delete this project?</h2>
       <p id="del-text"></p>
       <ul class="del-list">
-        <li>Deleted: the Hindi script, character choices for this video, and the dubbed video.</li>
-        <li>Kept: your original video file, your characters and their voices, and recorded voice lines (re-dubbing the same video costs no ElevenLabs credits).</li>
+        <li>Deleted: the dubbed video, the Hindi script, the recorded voice lines and all working files of this project (and the app’s copy of the video, if you uploaded it here).</li>
+        <li>Kept: your original video file, your characters and their voices, and anything another project still uses.</li>
       </ul>
       <p class="error" id="del-error" hidden></p>
       <div class="dialog-actions">
@@ -78,7 +93,37 @@
     <div class="lib-more"><button type="button" class="btn" id="lib-more" hidden>Show more</button></div>
   </dialog>
 
+  <dialog id="voices-dialog" class="lib-dialog">
+    <div class="lib-head">
+      <div>
+        <h2 id="vm-title">Voices</h2>
+        <p class="muted small">Rename or remove voices for this group only. Your ElevenLabs account and other groups don’t change.</p>
+      </div>
+      <button type="button" class="btn btn-icon" id="vm-close" title="Close">✕</button>
+    </div>
+    <div class="vm-filters">
+      <input type="text" id="vm-q" placeholder="Search voices…">
+      <label class="check small"><input type="checkbox" id="vm-hidden"> Show removed voices <span id="vm-hidden-n"></span></label>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm" id="vm-find">＋ Find more voices</button>
+    </div>
+    <div id="vm-list" class="lib-list"></div>
+  </dialog>
+
+  <dialog id="ask-dialog">
+    <form id="ask-form" method="dialog">
+      <h2 id="ask-title"></h2>
+      <p id="ask-text" class="muted"></p>
+      <input type="text" id="ask-input">
+      <p class="error" id="ask-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="ask-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="ask-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>
