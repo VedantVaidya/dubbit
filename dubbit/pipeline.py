@@ -270,7 +270,7 @@ def unresolved_speakers(job: Job) -> list[str]:
         if not info.get("lines"):
             continue  # only sounds, nothing to dub
         ch = info.get("character")
-        if not ch or (ch != KEEP_ORIGINAL and not characters.voice_for(ch)):
+        if not ch or (ch != KEEP_ORIGINAL and not characters.voice_for(job.state.group, ch)):
             out.append(spk)
     return out
 
@@ -301,7 +301,7 @@ def step_speakers(job: Job, log: Log) -> None:
         info["seconds"] = round(sum(s.end - s.start for s in speech), 1)
         info["example"] = max(ss, key=lambda s: s.end - s.start).text[:140]
         if not info.get("character") and speech:
-            name, score = characters.best_match(embeddings[spk])
+            name, score = characters.best_match(job.state.group, embeddings[spk])
             info["suggestion"], info["score"] = name, round(score, 3)
             if name and score >= settings.speaker_match_threshold:
                 info.update(character=name, auto=True)
@@ -330,7 +330,7 @@ def assign_speaker(job: Job, speaker: str, character: str, voice: str | None = N
         emb_file = job.speakers_dir / "embeddings.json"
         emb = json.loads(emb_file.read_text()).get(speaker) if emb_file.exists() else None
         voice_id = el.resolve_voice(voice) if voice else None
-        characters.upsert(character, voice_id=voice_id,
+        characters.upsert(job.state.group, character, voice_id=voice_id,
                           voice_name=el.voice_name(voice_id) if voice_id else None, embedding=emb)
     apply_speaker_map(job)
     if "estimate" in job.state.done_steps:
@@ -358,7 +358,7 @@ def step_translate(job: Job, log: Log) -> None:
                           "sounds": s.features.get("sounds", ""),
                           "phrases": [{"sec": round(p["end"] - p["start"], 2), "en": p["text"],
                                        "target_chars": t}
-                                      for p, t in zip(s.phrases, _phrase_targets(s))]})
+                                      for p, t in zip(s.phrases, _phrase_targets(job.state.group, s))]})
         prev = [{"character": s.character, "en": s.text, "hi": s.hindi}
                 for s in segs[:idxs[0]] if s.translated][-6:]
         result = translate.translate_batch(lines, job.state.context, prev)
@@ -373,8 +373,8 @@ def step_translate(job: Job, log: Log) -> None:
     _fit_script(job, segs, todo, log)
 
 
-def _phrase_targets(s: Segment) -> list[int]:
-    rate = characters.voice_rate(characters.voice_for(s.character) if s.character else None)
+def _phrase_targets(group: str, s: Segment) -> list[int]:
+    rate = characters.voice_rate(characters.voice_for(group, s.character) if s.character else None)
     return [max(3, round((p["end"] - p["start"]) * rate)) for p in s.phrases]
 
 
@@ -385,7 +385,7 @@ def _fit_script(job: Job, segs: list[Segment], idxs: list[int], log: Log, rounds
         bad = []
         for i in idxs:
             s = segs[i]
-            t = _phrase_targets(s)
+            t = _phrase_targets(job.state.group, s)
             if any(not (0.85 <= len(p["hindi"]) / tt <= 1.18) and abs(len(p["hindi"]) - tt) > 3
                    for p, tt in zip(s.phrases, t)):
                 bad.append({"id": s.id, "character": s.character,
@@ -409,12 +409,12 @@ def _line_text(s: Segment) -> str:
     return tags + " ".join(p["hindi"] for p in s.phrases)
 
 
-def _tts_work(segs: list[Segment]) -> list[tuple[Segment, str]]:
+def _tts_work(group: str, segs: list[Segment]) -> list[tuple[Segment, str]]:
     out = []
     for s in segs:
         if not _to_dub(s) or not s.translated:
             continue
-        voice = characters.voice_for(s.character) if s.character else None
+        voice = characters.voice_for(group, s.character) if s.character else None
         if not voice:
             raise Paused(f"Line {s.id} has no voice (character: {s.character}).")
         out.append((s, voice))
@@ -423,7 +423,7 @@ def _tts_work(segs: list[Segment]) -> list[tuple[Segment, str]]:
 
 def estimate(job: Job) -> dict:
     segs = job.load_segments()
-    work = _tts_work(segs)
+    work = _tts_work(job.state.group, segs)
     new = [(s, v) for s, v in work if not el.is_cached(_line_text(s), v)]
     chars = sum(len(_line_text(s)) for s, _ in new)
     credits = sum(el.estimate_credits(_line_text(s)) for s, v in new)
@@ -590,7 +590,7 @@ SYNC_ORDER = ["ok", "slow", "fast", "short", "long"]
 def step_synthesize(job: Job, log: Log) -> None:
     segs = job.load_segments()
     budget = el.CreditBudget(max(settings.max_credits_per_run, job.state.approved_credits))
-    work = {s.id: v for s, v in _tts_work(segs)}
+    work = {s.id: v for s, v in _tts_work(job.state.group, segs)}
     log(f"Recording {len(work)} Hindi lines (already-recorded lines are free)")
     job.clips_dir.mkdir(exist_ok=True)
     by_id = {s.id: i for i, s in enumerate(segs)}

@@ -46,7 +46,11 @@ const S = { info: {}, voices: null, chars: [], job: null, id: null, tab: "watch"
 /* ------------------------------------------------------------------ header */
 async function loadInfo() {
   try {
+    const before = JSON.stringify([S.info.youtube_connected, S.info.youtube_channel, S.info.credits_left]);
     S.info = await api("/api/info");
+    // the project's action card shows YouTube/credit details: redraw it when they change
+    if (S.id && S.job && $("#p-action") && before !== JSON.stringify([S.info.youtube_connected, S.info.youtube_channel, S.info.credits_left]))
+      renderAction(S.job);
     const c = $("#credits-chip");
     c.textContent = S.info.credits_left != null ? `${fmtNum(S.info.credits_left)} credits left` : "ElevenLabs not connected";
     const m = $("#mode-chip");
@@ -82,30 +86,161 @@ function route() {
   clearInterval(S.poll);
   S.audio.pause();
   const m = location.hash.match(/^#\/p\/([^/?]+)(?:\?tab=(\w+))?/);
-  if (m) { S.id = decodeURIComponent(m[1]); S.tab = m[2] || S.tab; renderProject(true); }
+  const g = location.hash.match(/^#\/g\/([^/?]+)/);
+  if (m) { S.gid = null; S.id = decodeURIComponent(m[1]); S.tab = m[2] || S.tab; renderProject(true); }
+  else if (g) renderGroup(decodeURIComponent(g[1]));
   else renderHome();
 }
 window.addEventListener("hashchange", route);
 
 /* ------------------------------------------------------------------ home */
+/* drag to reorder: works for the folder grid and the project list */
+function makeSortable(box, sel, save) {
+  let dragEl = null, moved = false;
+  $$(sel, box).forEach((el) => {
+    el.draggable = true;
+    el.addEventListener("dragstart", (e) => {
+      dragEl = el; moved = false; S.dragging = true;
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", el.dataset.id);
+      setTimeout(() => el.classList.add("dragging"), 0);
+    });
+    el.addEventListener("dragend", async () => {
+      el.classList.remove("dragging");
+      dragEl = null; S.dragging = false;
+      if (!moved) return;
+      try { await save($$(sel, box).map((x) => x.dataset.id)); } catch (err) { toast(err.message); }
+    });
+  });
+  box.addEventListener("dragover", (e) => {
+    if (!dragEl) return;
+    e.preventDefault();
+    const t = e.target.closest(sel);
+    if (!t || t === dragEl || t.parentElement !== box) return;
+    const r = t.getBoundingClientRect();
+    const grid = getComputedStyle(box).display === "grid";
+    const after = grid ? e.clientX - r.left > r.width / 2 : e.clientY - r.top > r.height / 2;
+    const ref = after ? t.nextSibling : t;
+    if (ref !== dragEl) { box.insertBefore(dragEl, ref); moved = true; }
+  });
+  box.addEventListener("drop", (e) => dragEl && e.preventDefault());
+}
+
+async function renameGroup(g, after) {
+  const name = await ask({ title: "Rename group", value: g.name, ok: "Rename" });
+  if (!name || name === g.name) return;
+  try { await api(`/api/groups/${encodeURIComponent(g.id)}`, { method: "PATCH", body: JSON.stringify({ name }) }); S.groups = null; toast("Group renamed"); after(); }
+  catch (e) { toast(e.message); }
+}
+async function renameProject(j, after) {
+  const name = await ask({ title: "Rename project", value: j.name, ok: "Rename" });
+  if (!name || name === j.name) return;
+  try { await api(`/api/jobs/${encodeURIComponent(j.id)}`, { method: "PATCH", body: JSON.stringify({ name }) }); toast("Project renamed"); after(); }
+  catch (e) { toast(e.message); }
+}
+
+// the list page currently shown (home = all groups, or one group's projects)
+function refreshList() { if (!S.id) (S.gid ? renderGroup(S.gid) : renderHome()); }
+const NEEDS_YOU = ["needs_voices", "needs_approval", "needs_review", "claude_limit", "error", "stopped"];
+
+async function newGroup() {
+  const name = await ask({ title: "New project group", text: "For example a game: GTA V, Red Dead Redemption 2… Videos in a group share characters and voices.", value: "", ok: "Create group" });
+  if (!name) return;
+  try {
+    const g = await api("/api/groups", { method: "POST", body: JSON.stringify({ name }) });
+    S.groups = null;
+    location.hash = `#/g/${encodeURIComponent(g.id)}`;
+  } catch (e) { toast(e.message); }
+}
+
+/* home: all groups, like folders */
 async function renderHome() {
-  S.id = null;
-  const jobs = await api("/api/jobs");
-  const app = $("#app");
-  app.innerHTML = `
-    <div class="page-head"><h1>Projects</h1>
-      <button class="btn btn-primary" id="new-btn">＋ New dub</button></div>
-    ${jobs.length ? `<div class="projects">${jobs.map(projectRow).join("")}</div>` : `
+  S.id = null; S.gid = null;
+  const [jobs, groups] = await Promise.all([api("/api/jobs"), api("/api/groups")]);
+  S.groups = groups;
+  $("#app").innerHTML = `
+    <div class="page-head"><h1>Project groups</h1>
+      <div class="head-right"><button class="btn" id="group-new">＋ New group</button>
+      <button class="btn btn-primary" data-new="">＋ New dub</button></div></div>
+    <div class="folders">${groups.map((g) => {
+      const gj = jobs.filter((j) => j.group === g.id);
+      const thumbs = gj.filter((j) => j.has_thumb).slice(0, 4);
+      const working = gj.filter((j) => j.status === "running").length;
+      const needs = gj.filter((j) => NEEDS_YOU.includes(j.status)).length;
+      return `
+      <a class="folder card" data-id="${esc(g.id)}" href="#/g/${encodeURIComponent(g.id)}">
+        <button class="btn btn-icon f-rename" title="Rename group">✎</button>
+        <div class="cover cover-${Math.min(thumbs.length, 4)}">
+          ${thumbs.length ? thumbs.map((j) => `<div style="background-image:url('/media/${encodeURIComponent(j.id)}/thumb.jpg')"></div>`).join("")
+            : `<span class="folder-icon">📁</span>`}
+        </div>
+        <div class="folder-info">
+          <h3>${esc(g.name)}</h3>
+          <div class="meta">${gj.length} ${gj.length === 1 ? "video" : "videos"} · ${g.characters} ${g.characters === 1 ? "character" : "characters"}</div>
+          ${working ? `<span class="badge b-running">${working} working</span>` : ""}
+          ${needs ? `<span class="badge b-approval">${needs} ${needs === 1 ? "needs" : "need"} you</span>` : ""}
+        </div>
+      </a>`; }).join("")}
+      <button class="folder folder-add" id="group-new2"><span>＋</span>New group</button>
+    </div>`;
+  $$("[data-new]").forEach((b) => b.addEventListener("click", () => openNew(b.dataset.new)));
+  $("#group-new").addEventListener("click", newGroup);
+  $("#group-new2").addEventListener("click", newGroup);
+  $$(".f-rename").forEach((b) => b.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    renameGroup(groups.find((g) => g.id === b.closest(".folder").dataset.id), renderHome);
+  }));
+  makeSortable($(".folders"), ".folder.card", (ids) =>
+    api("/api/groups-order", { method: "PUT", body: JSON.stringify({ ids }) }));
+  if (jobs.some((j) => j.status === "running"))
+    S.poll = setInterval(() => !S.id && !S.gid && !S.dragging && !document.querySelector("dialog[open]") && renderHome(), 3000);
+}
+
+/* one group: its projects */
+async function renderGroup(gid) {
+  S.id = null; S.gid = gid;
+  const [jobs, groups] = await Promise.all([api("/api/jobs"), api("/api/groups")]);
+  S.groups = groups;
+  const g = groups.find((x) => x.id === gid);
+  if (!g) { location.hash = "#/"; return; }
+  const gj = jobs.filter((j) => j.group === gid);
+  $("#app").innerHTML = `
+    <nav class="crumbs"><a href="#/">Project groups</a><span>›</span><b>${esc(g.name)}</b></nav>
+    <div class="page-head">
+      <div class="head-left"><h1>${esc(g.name)}</h1>
+        <div class="group-chip">${gj.length} ${gj.length === 1 ? "video" : "videos"} · ${g.characters} ${g.characters === 1 ? "character" : "characters"} · characters and voices are shared by every video here</div></div>
+      <div class="head-right">
+        <button class="btn btn-ghost btn-sm" id="g-voices">Voices</button>
+        <button class="btn btn-ghost btn-sm" id="g-rename">Rename</button>
+        ${gj.length || groups.length === 1 ? "" : `<button class="btn btn-ghost btn-sm btn-del" id="g-delete">Delete group</button>`}
+        <button class="btn btn-primary" id="g-new">＋ New dub</button>
+      </div>
+    </div>
+    ${gj.length ? `<div class="projects">${gj.map(projectRow).join("")}</div>` : `
       <div class="empty">
-        <h2>Dub your first video</h2>
-        <p class="muted">Add a cutscene in its original language. dubbit finds who is speaking,<br>
-        writes a Hindi script that fits their lips and records it with ElevenLabs voices.</p>
-        <button class="btn btn-primary" id="new-btn2">＋ New dub</button>
+        <h2>No videos in ${esc(g.name)} yet</h2>
+        <p class="muted">Add a cutscene in its original language. Characters you set up here<br>are recognised automatically in every later video of this group.</p>
+        <button class="btn btn-primary" id="g-new2">＋ New dub</button>
       </div>`}`;
-  $("#new-btn")?.addEventListener("click", openNew);
-  $("#new-btn2")?.addEventListener("click", openNew);
+  $("#g-new").addEventListener("click", () => openNew(gid));
+  $("#g-new2")?.addEventListener("click", () => openNew(gid));
+  $("#g-voices").addEventListener("click", () => openVoices(gid, g.name));
+  $("#g-rename").addEventListener("click", () => renameGroup(g, () => renderGroup(gid)));
+  $("#g-delete")?.addEventListener("click", async () => {
+    const yes = await ask({ title: `Delete the group “${g.name}”?`, text: `Its ${g.characters} characters and voice settings are deleted too. This can’t be undone.`, ok: "Delete group", danger: true });
+    if (!yes) return;
+    try { await api(`/api/groups/${encodeURIComponent(gid)}`, { method: "DELETE" }); S.groups = null; toast("Group deleted"); location.hash = "#/"; }
+    catch (e) { toast(e.message); }
+  });
   $$(".project").forEach((el) => el.addEventListener("click", () => (location.hash = `#/p/${el.dataset.id}`)));
-  if (jobs.some((j) => j.status === "running")) S.poll = setInterval(() => !S.id && renderHome(), 3000);
+  $$(".p-rename").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    renameProject(gj.find((j) => j.id === b.closest(".project").dataset.id), () => renderGroup(gid));
+  }));
+  if (gj.length > 1) makeSortable($(".projects"), ".project", (ids) =>
+    api(`/api/groups/${encodeURIComponent(gid)}/order`, { method: "PUT", body: JSON.stringify({ ids }) }));
+  if (gj.some((j) => j.status === "running"))
+    S.poll = setInterval(() => S.gid === gid && !S.id && !S.dragging && !document.querySelector("dialog[open]") && renderGroup(gid), 3000);
 }
 
 function projectRow(j) {
@@ -121,15 +256,21 @@ function projectRow(j) {
         ${j.status === "running" ? `<div class="msg">${esc(j.message)}</div><div class="progress"><div style="width:${Math.round(overallProgress(j) * 100)}%"></div></div>`
           : attention ? `<div class="msg">${attention}</div>` : j.status === "error" ? `<div class="msg">${esc(j.message).slice(0, 140)}</div>` : ""}
       </div>
-      <div>${statusBadge(j)}</div>
+      <div class="row-end"><button class="btn btn-ghost btn-sm p-rename" title="Rename project">✎ Rename</button>${statusBadge(j)}</div>
     </div>`;
 }
 
 /* ------------------------------------------------------------------ new dub dialog */
 let pickedFile = null;
-function openNew() {
+async function openNew(gid = "") {
   pickedFile = null;
   $("#new-form").reset();
+  const groups = S.groups || (S.groups = await api("/api/groups"));
+  const sel = $("#group-input");
+  sel.innerHTML = groups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("") +
+    `<option value="__new">＋ New group…</option>`;
+  sel.value = gid || (groups[0] && groups[0].id) || "__new";
+  $("#new-group-input").hidden = sel.value !== "__new";
   $("#drop").classList.remove("has");
   $("#drop-name").textContent = "The original-language video (MP4, MOV, MKV…)";
   $("#new-error").hidden = true;
@@ -148,6 +289,10 @@ drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.ad
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
 drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); e.dataTransfer.files[0] && setPicked(e.dataTransfer.files[0]); });
 $("#new-cancel").addEventListener("click", () => $("#new-dialog").close());
+$("#group-input").addEventListener("change", (e) => {
+  $("#new-group-input").hidden = e.target.value !== "__new";
+  if (e.target.value === "__new") $("#new-group-input").focus();
+});
 $("#new-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const path = $("#path-input").value.trim();
@@ -156,6 +301,10 @@ $("#new-form").addEventListener("submit", (e) => {
   if (pickedFile && !path) fd.append("file", pickedFile);
   fd.append("path", path);
   fd.append("context", $("#context-input").value);
+  if ($("#group-input").value === "__new") {
+    if (!$("#new-group-input").value.trim()) { showNewError("Name the new group."); return; }
+    fd.append("new_group", $("#new-group-input").value.trim());
+  } else fd.append("group", $("#group-input").value);
   fd.append("upload", $("#upload-input").checked ? "true" : "false");
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/jobs");
@@ -186,18 +335,25 @@ async function renderProject(first = false) {
   if (first) {
     if (!location.hash.includes("tab=")) S.tab = j.status === "needs_voices" ? "cast" : ["needs_approval", "needs_review"].includes(j.status) ? "script" : "watch";
     $("#app").innerHTML = `
-      <a class="back" href="#/">← Projects</a>
-      <div class="page-head"><h1 id="p-title"></h1><div class="head-right"><div id="p-badge"></div><button class="btn btn-ghost btn-sm btn-del" id="p-del">Delete</button></div></div>
+      <nav class="crumbs" id="p-crumbs"><a href="#/">Project groups</a><span>›</span><a id="p-crumb-group"></a></nav>
+      <div class="page-head"><div class="head-left"><h1 id="p-title"></h1></div><div class="head-right"><div id="p-badge"></div><button class="btn btn-ghost btn-sm" id="p-rename">Rename</button><button class="btn btn-ghost btn-sm btn-del" id="p-del">Delete</button></div></div>
       <div class="steps" id="p-steps"></div>
       <div id="p-action"></div>
       <div class="tabs" id="p-tabs"></div>
       <div id="p-body"></div>`;
     S.sig = "";
     $("#p-del").addEventListener("click", openDelete);
-    if (!S.voices) api("/api/voices").then((v) => { S.voices = v; if (S.tab === "cast") renderCast(); }).catch(() => { S.voices = []; if (S.tab === "cast") renderCast(); });
-    api("/api/characters").then((c) => (S.chars = c));
+    const doRename = () => renameProject(S.job, () => renderProject());
+    $("#p-rename").addEventListener("click", doRename);
+    $("#p-title").addEventListener("click", doRename);
+    if (S.voicesGroup !== j.group) {
+      S.voices = null;
+      loadGroupVoices(j.group).then(() => S.tab === "cast" && renderCast()).catch(() => { S.voices = []; if (S.tab === "cast") renderCast(); });
+    }
+    api(`/api/groups/${encodeURIComponent(j.group)}/characters`).then((c) => (S.chars = c));
   }
   $("#p-title").textContent = j.name;
+  const cg = $("#p-crumb-group"); cg.textContent = j.group_name; cg.href = `#/g/${encodeURIComponent(j.group)}`;
   $("#p-badge").innerHTML = statusBadge(j);
   renderSteps(j);
   renderAction(j);
@@ -263,10 +419,13 @@ function renderAction(j) {
       "Re-record only the changed lines and rebuild the video. Everything else is reused for free.",
       `<button class="btn btn-primary" data-run="0">Apply changes</button>`);
   } else if (j.status === "done") {
-    const yt = j.youtube_id ? `<a class="btn" href="https://youtu.be/${esc(j.youtube_id)}" target="_blank">Open on YouTube</a>`
-      : `<button class="btn" id="yt-btn">Upload to YouTube</button>`;
+    const yt = (j.youtube_id ? `<a class="btn" href="https://youtu.be/${esc(j.youtube_id)}" target="_blank">Open on YouTube</a>
+        <button class="btn" id="yt-btn">Upload again</button>` : `<button class="btn" id="yt-btn">Upload to YouTube</button>`);
+    const ch = S.info.youtube_connected
+      ? `<div class="yt-line">YouTube: uploads go to <b>${esc(S.info.youtube_channel?.title || "the channel you signed in with")}</b> · <a id="yt-switch">Switch channel</a></div>`
+      : (S.info.youtube_configured ? `<div class="yt-line">YouTube: not connected yet. You’ll pick the channel when you upload.</div>` : "");
     html = action("a-done", "✓", "Your Hindi dub is ready",
-      `${fmtNum(j.credits_spent)} credits used. Watch it below, fix any line in the Script tab, then export.`,
+      `${fmtNum(j.credits_spent)} credits used. Watch it below, fix any line in the Script tab, then export.${ch}`,
       `${yt}<a class="btn btn-primary" href="/media/${encodeURIComponent(j.id)}/video/dubbed" download="${esc(j.name)}_hindi.mp4">Download MP4</a>`);
   } else {
     html = action("a-running", `<div class="spinner"></div>`, "Starting", "", "");
@@ -274,10 +433,40 @@ function renderAction(j) {
   $("#p-action").innerHTML = html;
   $$("#p-action [data-go]").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.go)));
   $$("#p-action [data-run]").forEach((b) => b.addEventListener("click", () => runJob(b.dataset.run === "1")));
+  $("#yt-switch")?.addEventListener("click", async () => {
+    const yes = await ask({ title: "Switch YouTube channel?", text: "dubbit forgets the current sign-in. A new tab opens where you pick the Google account and channel to upload to. Videos already uploaded stay where they are.", ok: "Switch channel" });
+    if (!yes) return;
+    try {
+      await api("/api/youtube/disconnect", { method: "POST" });
+      window.open("/youtube/connect", "_blank");
+      toast("Pick the channel in the new tab, then come back here.", 5000);
+      await loadInfo(); renderAction(S.job);
+      const again = () => loadInfo().then(() => { renderAction(S.job); if (!S.info.youtube_connected && S.id) setTimeout(again, 4000); });
+      setTimeout(again, 4000);
+    } catch (e) { toast(e.message); }
+  });
   $("#yt-btn")?.addEventListener("click", async () => {
-    if (!confirm("Upload this video to YouTube now? It is uploaded as private.")) return;
-    await api(`/api/jobs/${encodeURIComponent(S.id)}/youtube`, { method: "POST" });
-    toast("Uploading to YouTube… see the Log tab");
+    if (!S.info.youtube_configured) { toast("Add your Google OAuth client file at secrets/client_secret.json first (see README).", 5000); return; }
+    if (!S.info.youtube_connected) {
+      // sign in as a tab of this same window (works in incognito); Google sends you back and the upload starts
+      window.open(`/youtube/connect?job=${encodeURIComponent(S.id)}`, "_blank");
+      toast("Sign in to YouTube in the new tab. The upload starts right after.", 5000);
+      setTimeout(loadInfo, 15000);
+      return;
+    }
+    const chName = S.info.youtube_channel?.title || "the channel you signed in with";
+    const yes = await ask({ title: `Upload to ${chName}?`, text: "The video is uploaded as private, with a Hindi title and description. Wrong channel? Cancel and use “Switch channel”.", ok: "Upload" });
+    if (!yes) return;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(S.id)}/youtube`, { method: "POST" });
+      toast("Uploading to YouTube… progress is in the Log tab");
+    } catch (err) {
+      if (/Connect your YouTube/.test(err.message)) {
+        S.info.youtube_connected = false;
+        window.open(`/youtube/connect?job=${encodeURIComponent(S.id)}`, "_blank");
+        toast("Sign in to YouTube in the new tab. The upload starts right after.", 5000);
+      } else toast(err.message, 5000);
+    }
   });
 }
 function action(cls, icon, title, text, buttons) {
@@ -318,18 +507,115 @@ function renderBody(changed) {
   else if (S.tab === "script") renderScript();
 }
 
-/* ------------------------------------------------------------------ voice library */
-// add newly available voices to every dropdown without losing unsaved choices
+/* ------------------------------------------------------------------ voices of a group */
+async function loadGroupVoices(gid, refresh = false) {
+  S.voices = await api(`/api/groups/${encodeURIComponent(gid)}/voices${refresh ? "?refresh=true" : ""}`);
+  S.voicesGroup = gid;
+  return S.voices;
+}
+// rebuild every dropdown from the group's list, keeping each one's (unsaved) choice
 function syncVoiceOptions() {
   $$(".c-voice").forEach((sel) => {
-    const have = new Set([...sel.options].map((o) => o.value));
-    for (const v of S.voices) if (!have.has(v.voice_id)) {
-      const o = document.createElement("option");
-      o.value = v.voice_id; o.textContent = voiceLabel(v);
-      sel.appendChild(o);
-    }
+    const cur = sel.value;
+    const keep = [...sel.options].find((o) => o.value === cur);
+    const list = S.voices.map((v) => [v.voice_id, voiceLabel(v)]);
+    if (cur && !list.some(([id]) => id === cur)) list.push([cur, keep ? keep.textContent : cur]);
+    sel.innerHTML = `<option value="">Choose a Hindi voice…</option>` +
+      list.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join("");
+    sel.value = cur;
   });
 }
+
+/* voice manager: rename / remove voices for one group */
+const VM = { gid: null };
+async function openVoices(gid, name) {
+  stopAudio();
+  VM.gid = gid;
+  $("#vm-title").textContent = `Voices for ${name}`;
+  $("#vm-q").value = ""; $("#vm-hidden").checked = false;
+  $("#vm-list").innerHTML = `<p class="muted">Loading…</p>`;
+  $("#voices-dialog").showModal();
+  await loadVM();
+}
+async function loadVM() {
+  try { VM.all = await api(`/api/groups/${encodeURIComponent(VM.gid)}/voices?all=true`); }
+  catch (e) { $("#vm-list").innerHTML = `<p class="error">${esc(e.message)}</p>`; return; }
+  drawVM();
+}
+function drawVM() {
+  const q = $("#vm-q").value.trim().toLowerCase(), showHidden = $("#vm-hidden").checked;
+  const nHidden = VM.all.filter((v) => v.hidden).length;
+  $("#vm-hidden-n").textContent = nHidden ? `(${nHidden})` : "";
+  const rows = VM.all.filter((v) => (showHidden || !v.hidden) &&
+    (!q || `${v.name} ${v.original_name} ${JSON.stringify(v.labels || {})}`.toLowerCase().includes(q)));
+  $("#vm-list").innerHTML = rows.map((v) => {
+    const l = v.labels || {};
+    const tags = [l.gender, l.age && String(l.age).replace("_", " "), l.accent].filter(Boolean).join(" · ");
+    return `
+    <div class="vm-row ${v.hidden ? "is-hidden" : ""}" data-id="${esc(v.voice_id)}">
+      <button class="btn btn-icon vm-play" title="Listen" ${v.preview_url ? "" : "disabled"}>▶</button>
+      <div>
+        <input type="text" class="vm-name" value="${esc(v.name)}" placeholder="${esc(v.original_name)}" ${v.hidden ? "disabled" : ""}>
+        <div class="tags">${esc(tags)}${v.renamed ? ` · ElevenLabs name: ${esc(v.original_name.split(" - ")[0])} · <a class="vm-reset">use that</a>` : ""}
+          ${v.used_by.length ? `<span class="used">Used by ${esc(v.used_by.join(", "))}</span>` : ""}</div>
+      </div>
+      ${v.hidden ? `<button class="btn btn-sm vm-restore">Restore</button>`
+        : `<button class="btn btn-sm btn-ghost btn-del vm-remove" ${v.used_by.length ? `disabled title="Give ${esc(v.used_by.join(", "))} another voice first"` : ""}>Remove</button>`}
+    </div>`; }).join("") || `<p class="muted">No voices match.</p>`;
+}
+async function setGroupVoice(id, body) {
+  await api(`/api/groups/${encodeURIComponent(VM.gid)}/voices/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
+  await loadVM();
+}
+$("#vm-list").addEventListener("click", async (e) => {
+  const row = e.target.closest(".vm-row"); if (!row) return;
+  const v = VM.all.find((x) => x.voice_id === row.dataset.id);
+  try {
+    if (e.target.closest(".vm-play")) return playUrl(v.preview_url, e.target.closest(".vm-play"));
+    if (e.target.closest(".vm-remove")) { stopAudio(); await setGroupVoice(v.voice_id, { hidden: true }); toast(`${v.name} removed from this group`); }
+    if (e.target.closest(".vm-restore")) { await setGroupVoice(v.voice_id, { hidden: false }); toast(`${v.name} is back`); }
+    if (e.target.closest(".vm-reset")) { await setGroupVoice(v.voice_id, { name: "" }); toast("Name reset"); }
+  } catch (err) { toast(err.message, 5000); }
+});
+$("#vm-list").addEventListener("change", async (e) => {
+  if (!e.target.classList.contains("vm-name")) return;
+  const id = e.target.closest(".vm-row").dataset.id;
+  const v = VM.all.find((x) => x.voice_id === id);
+  const name = e.target.value.trim();
+  if (name === v.name) return;
+  try { await setGroupVoice(id, { name: name === v.original_name ? "" : name }); toast("Renamed"); }
+  catch (err) { toast(err.message); }
+});
+$("#vm-list").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.classList.contains("vm-name")) e.target.blur(); });
+$("#vm-q").addEventListener("input", drawVM);
+$("#vm-hidden").addEventListener("change", drawVM);
+$("#vm-find").addEventListener("click", () => { $("#voices-dialog").close(); openLibrary(); });
+$("#vm-close").addEventListener("click", () => $("#voices-dialog").close());
+$("#voices-dialog").addEventListener("close", async () => {
+  stopAudio();
+  if (S.job && S.job.group === VM.gid) { await loadGroupVoices(VM.gid); syncVoiceOptions(); }
+  refreshList();
+});
+
+/* small input / confirm box (instead of the browser's prompt) */
+function ask({ title, text = "", value = null, ok = "OK", danger = false }) {
+  return new Promise((resolve) => {
+    $("#ask-title").textContent = title; $("#ask-text").textContent = text;
+    $("#ask-text").hidden = !text;
+    const inp = $("#ask-input"); inp.hidden = value === null; inp.value = value ?? "";
+    $("#ask-error").hidden = true;
+    const okb = $("#ask-ok"); okb.textContent = ok; okb.className = `btn ${danger ? "btn-danger" : "btn-primary"}`;
+    const d = $("#ask-dialog");
+    const done = (v) => { d.close(); resolve(v); };
+    $("#ask-form").onsubmit = (e) => { e.preventDefault(); if (value !== null && !inp.value.trim()) return; done(value === null ? true : inp.value.trim()); };
+    $("#ask-cancel").onclick = () => done(null);
+    d.oncancel = () => resolve(null);
+    d.showModal();
+    if (value !== null) { inp.focus(); inp.select(); }
+  });
+}
+
+/* ------------------------------------------------------------------ voice library */
 const LIB = { page: 0, t: null };
 function openLibrary() {
   stopAudio();
@@ -367,8 +653,7 @@ $("#lib-list").addEventListener("click", async (e) => {
   try {
     const v = await api("/api/library/add", { method: "POST",
       body: JSON.stringify({ public_owner_id: add.dataset.owner, voice_id: add.dataset.id, name: add.dataset.name }) });
-    S.voices = await api("/api/voices");
-    syncVoiceOptions();
+    if (S.job) { await loadGroupVoices(S.job.group); syncVoiceOptions(); }
     add.textContent = "✓ Added"; add.classList.add("btn-added");
     toast(`${v.name || add.dataset.name} added. Pick it in a speaker’s voice list.`);
   } catch (err) { toast(err.message, 5000); add.disabled = false; add.textContent = "＋ Add"; }
@@ -395,7 +680,7 @@ $("#del-confirm").addEventListener("click", async () => {
     await api(`/api/jobs/${encodeURIComponent(S.id)}`, { method: "DELETE" });
     $("#del-dialog").close();
     toast("Project deleted");
-    location.hash = "#/";
+    location.hash = `#/g/${encodeURIComponent(S.job.group)}`;
   } catch (e) {
     $("#del-error").textContent = e.message; $("#del-error").hidden = false;
     $("#del-confirm").disabled = false;
@@ -479,7 +764,8 @@ function drawTimeline(t) {
 function voiceLabel(v) {
   const l = v.labels || {};
   const bits = [l.gender, l.age && String(l.age).replace("_", " "), l.accent].filter(Boolean).join(", ");
-  return `${v.name.split(" - ")[0]}${bits ? ` — ${bits}` : ""}`;
+  const name = v.renamed ? `${v.name} (${v.original_name.split(" - ")[0]})` : v.name.split(" - ")[0];
+  return `${name}${bits ? ` — ${bits}` : ""}`;
 }
 function renderCast() {
   const j = S.job;
@@ -496,7 +782,8 @@ function renderCast() {
     <div class="cast-bar">
       <span class="small muted" id="cast-status">Pick a character name and a Hindi voice for each speaker.</span>
       <span class="spacer"></span>
-      <button class="btn btn-ghost" id="voices-refresh" title="Load voices you added on elevenlabs.io">↻ Refresh voices</button>
+      <button class="btn btn-ghost" id="voices-refresh" title="Load voices you added on elevenlabs.io">↻ Refresh</button>
+      <button class="btn" id="voices-manage" title="Rename or remove voices for this group">Manage voices</button>
       <button class="btn" id="voices-find">＋ Find more voices</button>
       <button class="btn btn-primary" id="cast-save" disabled>Save changes</button>
     </div>
@@ -567,9 +854,10 @@ function renderCast() {
   updateCastBar();
 
   $("#voices-find").addEventListener("click", openLibrary);
+  $("#voices-manage").addEventListener("click", () => openVoices(j.group, j.group_name));
   $("#voices-refresh").addEventListener("click", async (e) => {
     e.currentTarget.disabled = true;
-    try { S.voices = await api("/api/voices?refresh=true"); syncVoiceOptions(); toast(`${S.voices.length} voices in your list`); }
+    try { await loadGroupVoices(j.group, true); syncVoiceOptions(); toast(`${S.voices.length} voices in this group`); }
     catch (err) { toast(err.message); }
     e.currentTarget.disabled = false;
   });
@@ -586,7 +874,7 @@ function renderCast() {
         r = await api(`/api/jobs/${encodeURIComponent(j.id)}/speakers/${encodeURIComponent(c.spkId)}`,
           { method: "PUT", body: JSON.stringify(c.value()) });
       }
-      S.chars = await api("/api/characters");
+      S.chars = await api(`/api/groups/${encodeURIComponent(j.group)}/characters`);
       toast(r && r.unresolved.length ? `Saved. ${r.unresolved.length} still to set.` : "Saved");
       await renderProject();
       renderBody(true);
