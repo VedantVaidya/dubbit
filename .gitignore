@@ -6,6 +6,7 @@ secrets/
 jobs/
 cache/
 inbox/
+/studio/
 library/
 *.egg-info/
 .gradio/

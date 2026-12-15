@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio · dubbit</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/style.css?v=33">
+  <link rel="stylesheet" href="/static/studio.css?v=10">
+</head>
+<body class="studio-body">
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="dubbit home"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" class="logo" aria-hidden="true">
+  <rect width="32" height="32" rx="8" fill="#e8590c"/>
+  <g fill="#fff">
+    <rect x="7.5" y="13" width="2.6" height="6" rx="1.3"/>
+    <rect x="12.1" y="9" width="2.6" height="14" rx="1.3"/>
+    <rect x="16.7" y="11" width="2.6" height="10" rx="1.3"/>
+    <rect x="21.3" y="14" width="2.6" height="4" rx="1.3"/>
+  </g>
+</svg><span class="wordmark">dubbit</span><span class="studio-tag">Studio</span></a>
+    <div class="topbar-right">
+      <span id="mode-chip" class="chip chip-warn" hidden></span>
+      <span id="credits-chip" class="chip"></span>
+    </div>
+  </header>
+  <main id="app"></main>
+
+  <dialog id="ask-dialog">
+    <form id="ask-form" method="dialog">
+      <h2 id="ask-title"></h2>
+      <div id="ask-text" class="muted"></div>
+      <input type="text" id="ask-input">
+      <div id="ask-extra"></div>
+      <p class="error" id="ask-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="ask-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="ask-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="yt-dialog" class="yt-dialog">
+    <form id="yt-form" method="dialog">
+      <h2>Upload to YouTube</h2>
+      <div id="yt-body"></div>
+      <p class="error" id="yt-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="yt-cancel">Cancel</button>
+        <button type="submit" class="btn btn-yt" id="yt-ok">Upload</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/studio.js?v=11"></script>
+</body>
+</html>

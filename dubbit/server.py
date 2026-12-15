@@ -161,11 +161,11 @@ def _group(gid: str) -> dict:
 
 @app.get("/api/groups")
 def list_groups():
-    jobs = Job.all()
+    jobs = _all_projects()
     out = []
     for gid, g in groups.load_all().items():
         out.append({"id": gid, "name": g["name"], "created": g.get("created", 0),
-                    "projects": sum(1 for j in jobs if j.state.group == gid),
+                    "projects": sum(1 for j in jobs if j["group"] == gid),
                     "characters": len(characters.load(gid)), "hidden_voices": len(g.get("hidden", [])),
                     "sort": groups.sort_key(gid, g)})
     return sorted(out, key=lambda g: g["sort"])
@@ -184,7 +184,13 @@ def order_groups(req: OrderReq):
 @app.put("/api/groups/{gid}/order")
 def order_projects(gid: str, req: OrderReq):
     _group(gid)
+    from . import studio
     for i, jid in enumerate(req.ids):
+        if studio.is_studio(jid):
+            with studio.edit(jid) as sp:
+                if sp.get("group") == gid:
+                    sp["order"] = i
+            continue
         try:
             j = Job(jid)
         except FileNotFoundError:
@@ -221,7 +227,7 @@ def rename_group(gid: str, req: GroupReq):
 @app.delete("/api/groups/{gid}")
 def delete_group(gid: str):
     _group(gid)
-    n = sum(1 for j in Job.all() if j.state.group == gid)
+    n = sum(1 for j in _all_projects() if j["group"] == gid)
     if n:
         raise HTTPException(409, f"This group still has {n} project{'s' if n > 1 else ''}. Delete them first.")
     try:
@@ -268,9 +274,17 @@ def get_characters(gid: str):
 
 
 # ------------------------------------------------------------------ projects
+def _all_projects() -> list[dict]:
+    """Text-to-speech projects and studio projects, in their groups' order."""
+    from . import studio
+    items = [{**_summary(j), "kind": "tts", "order": j.state.order} for j in Job.all()]
+    items += [studio.summary(p) for p in studio.all_projects()]
+    return sorted(items, key=lambda x: x["order"] if x.get("order") is not None else -(x.get("created") or x.get("updated") or 0))
+
+
 @app.get("/api/jobs")
 def list_jobs():
-    return [_summary(j) for j in Job.all()]
+    return _all_projects()
 
 
 @app.post("/api/jobs")
@@ -305,9 +319,10 @@ def get_job(job_id: str):
     job = _job(job_id)
     lib = characters.load(job.state.group)
     speakers = []
+    counts = pipeline.speaker_lines(job) if job.state.speakers else {}
     for spk, info in job.state.speakers.items():
         ch = info.get("character")
-        speakers.append({"id": spk, **info,
+        speakers.append({"id": spk, **info, "lines": counts.get(spk, 0), "all_lines": info.get("lines", 0),
                          "voice_id": lib.get(ch or "", {}).get("voice_id"),
                          "voice_name": groups.voice_name(job.state.group, lib.get(ch or "", {}).get("voice_id") or "",
                                                          lib.get(ch or "", {}).get("voice_name"))})
@@ -323,6 +338,7 @@ def get_job(job_id: str):
     return {**_summary(job), "context": job.state.context, "estimate": job.state.estimate,
             "credits_spent": job.state.credits_spent, "log": job.state.log[-60:],
             "unresolved": pipeline.unresolved_speakers(job) if job.state.speakers else [],
+            "missing_voices": pipeline.missing_voices(job) if job.state.speakers else [],
             "speakers": speakers, "segments": segs}
 
 
@@ -378,6 +394,7 @@ def set_context(job_id: str, req: ContextReq):
 class SpeakerReq(BaseModel):
     character: str
     voice_id: str | None = None
+    name_only: bool = False   # from the Script: name the speaker now, pick the voice later in Cast
 
 
 @app.put("/api/jobs/{job_id}/speakers/{spk}")
@@ -385,13 +402,49 @@ def set_speaker(job_id: str, spk: str, req: SpeakerReq):
     job = _job(job_id)
     if _running(job_id):
         raise HTTPException(409, "Wait until the current step finishes")
-    if req.character != KEEP_ORIGINAL and not req.voice_id and not characters.voice_for(job.state.group, req.character):
+    if (not req.name_only and req.character != KEEP_ORIGINAL and not req.voice_id
+            and not characters.voice_for(job.state.group, req.character)):
         raise HTTPException(400, f"Choose a voice for {req.character}")
     try:
         pipeline.assign_speaker(job, spk, req.character, req.voice_id)
     except (KeyError, ValueError) as e:
         raise HTTPException(400, str(e))
     return {"ok": True, "unresolved": pipeline.unresolved_speakers(job)}
+
+
+class CharVoiceReq(BaseModel):
+    voice_id: str
+
+
+@app.put("/api/jobs/{job_id}/characters/{name}")
+def set_character_voice(job_id: str, name: str, req: CharVoiceReq):
+    """Give a character (picked for lines in the script) a voice in this project's group."""
+    job = _job(job_id)
+    if _running(job_id):
+        raise HTTPException(409, "Wait until the current step finishes")
+    if not name.strip() or name == KEEP_ORIGINAL:
+        raise HTTPException(400, "No character name")
+    characters.upsert(job.state.group, name.strip(), voice_id=req.voice_id,
+                      voice_name=el.voice_name(req.voice_id))
+    if "estimate" in job.state.done_steps:
+        job.invalidate_from("estimate")
+    return {"ok": True, "missing": pipeline.missing_voices(job)}
+
+
+class SplitReq(BaseModel):
+    at: int        # phrase
+    word: int = 0  # split before this word of the phrase (0 = before the phrase)
+
+
+@app.post("/api/jobs/{job_id}/lines/{sid}/split")
+def split_line(job_id: str, sid: int, req: SplitReq):
+    job = _job(job_id)
+    if _running(job_id):
+        raise HTTPException(409, "Wait until the current step finishes")
+    try:
+        return {"ok": True, "new_id": pipeline.split_line(job, sid, req.at, req.word)}
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
 
 
 class LineReq(BaseModel):
@@ -489,6 +542,9 @@ def media_video(job_id: str, which: str):
 
 @app.get("/media/{job_id}/thumb.jpg")
 def media_thumb(job_id: str):
+    from . import studio
+    if studio.is_studio(job_id):
+        return _file(settings.jobs_dir / job_id / "thumb.jpg", "image/jpeg")
     return _file(_job(job_id).thumbnail, "image/jpeg")
 
 
@@ -558,6 +614,16 @@ def index(request: Request, code: str = "", state: str = "", error: str = ""):
                                   "shows in the project’s Log tab." if job_id else
                                   f"Uploads will go{where or ' to this channel'}. You can close this tab.", home))
     return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+from . import studio as _studio  # noqa: E402
+
+app.include_router(_studio.router)
+
+
+@app.get("/studio")
+def studio_page():
+    return FileResponse(WEB / "studio.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=WEB), name="static")

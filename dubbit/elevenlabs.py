@@ -284,3 +284,40 @@ def add_library_voice(public_owner_id: str, voice_id: str, name: str) -> dict:
     new_id = r.json().get("voice_id", voice_id)
     list_voices(refresh=True)
     return next((v for v in list_voices() if v["voice_id"] == new_id), {"voice_id": new_id, "name": name})
+
+
+# --------------------------------------------------------------- voice changer
+def sts_credits(seconds: float) -> int:
+    """Credits for sending this much audio to the voice changer (billed per minute of audio)."""
+    raw = seconds / 60 * settings.sts_credits_per_min
+    return max(1, int(round(raw * _billing_factor(settings.sts_model)))) if seconds > 0 else 0
+
+
+def voice_change(wav: Path, voice_id: str, budget: CreditBudget, denoise: bool = False,
+                 cache_dir: Path | None = None) -> Path:
+    """Re-voice a recording with another voice (speech-to-speech).
+
+    The result is kept in `cache_dir` (the caller's project), so asking again for the same
+    audio is free until the caller deletes it. Send only speech (silence is billed too) and
+    at most 5 minutes per call.
+    """
+    cache_dir = cache_dir or settings.cache_dir / "sts"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = audio.text_hash(audio.file_hash(wav), voice_id, settings.sts_model, bool(denoise), "sts1")
+    path = cache_dir / f"{key}.mp3"
+    if path.exists():
+        return path
+    if settings.mock_elevenlabs or voice_id.startswith("say:"):
+        # free stand-in: shift the pitch down so you can hear that it "changed"
+        audio.ffmpeg("-i", wav, "-af", "asetrate=44100*0.84,aresample=44100,atempo=1.19048",
+                     "-ac", "1", "-b:a", "128k", path)
+        return path
+    budget.charge(sts_credits(audio.wav_seconds(wav)))
+    data = {"model_id": settings.sts_model, "remove_background_noise": "true" if denoise else "false"}
+    blob = wav.read_bytes()
+    r = _request("POST", f"/v1/voice-changer/{voice_id}", params={"output_format": "mp3_44100_128"},
+                 data=data, files={"audio": (wav.name, blob, "audio/wav")})
+    tmp = path.with_suffix(".part")
+    tmp.write_bytes(r.content)
+    shutil.move(tmp, path)
+    return path

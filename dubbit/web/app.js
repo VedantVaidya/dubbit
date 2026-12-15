@@ -70,12 +70,15 @@ function statusBadge(j) {
     claude_limit: ["Waiting for Claude", "b-approval"],
     needs_review: ["Review script", "b-approval"],
     done: j.pending_changes ? ["Changes not applied", "b-changes"] : ["Ready", "b-done"],
+    studio: j.youtube_id ? ["On YouTube", "b-done"] : j.has_output ? ["Exported", "b-done"] : ["In progress", "b-new"],
+    studio_error: ["Failed", "b-error"],
   };
   const [t, c] = map[j.status] || [j.status, "b-new"];
   return `<span class="badge ${c}">${t}</span>`;
 }
 
 function overallProgress(j) {
+  if (j.kind === "studio") return j.progress || 0;
   if (j.status === "done") return 1;
   const i = PIPE.indexOf(j.step);
   return i < 0 ? 0 : (i + (j.progress || 0)) / PIPE.length;
@@ -135,13 +138,16 @@ async function renameGroup(g, after) {
 async function renameProject(j, after) {
   const name = await ask({ title: "Rename project", value: j.name, ok: "Rename" });
   if (!name || name === j.name) return;
-  try { await api(`/api/jobs/${encodeURIComponent(j.id)}`, { method: "PATCH", body: JSON.stringify({ name }) }); toast("Project renamed"); after(); }
+  const req = j.kind === "studio" ? [`/api/studio/${encodeURIComponent(j.id)}`, { title: name }] : [`/api/jobs/${encodeURIComponent(j.id)}`, { name }];
+  try { await api(req[0], { method: "PATCH", body: JSON.stringify(req[1]) }); toast("Project renamed"); after(); }
   catch (e) { toast(e.message); }
 }
 
 // the list page currently shown (home = all groups, or one group's projects)
 function refreshList() { if (!S.id) (S.gid ? renderGroup(S.gid) : renderHome()); }
-const NEEDS_YOU = ["needs_voices", "needs_approval", "needs_review", "claude_limit", "error", "stopped"];
+const NEEDS_YOU = ["needs_voices", "needs_approval", "needs_review", "claude_limit", "error", "stopped", "studio_error"];
+/* a studio project (your own voice) opens in the Studio editor */
+const openProject = (j) => { if (j.kind === "studio") location.href = `/studio#/p/${encodeURIComponent(j.id)}`; else location.hash = `#/p/${encodeURIComponent(j.id)}`; };
 
 async function newGroup() {
   const name = await ask({ title: "New project group", text: "For example a game: GTA V, Red Dead Redemption 2… Videos in a group share characters and voices.", value: "", ok: "Create group" });
@@ -232,7 +238,7 @@ async function renderGroup(gid) {
     try { await api(`/api/groups/${encodeURIComponent(gid)}`, { method: "DELETE" }); S.groups = null; toast("Group deleted"); location.hash = "#/"; }
     catch (e) { toast(e.message); }
   });
-  $$(".project").forEach((el) => el.addEventListener("click", () => (location.hash = `#/p/${el.dataset.id}`)));
+  $$(".project").forEach((el) => el.addEventListener("click", () => openProject(gj.find((j) => j.id === el.dataset.id))));
   $$(".p-rename").forEach((b) => b.addEventListener("click", (e) => {
     e.stopPropagation();
     renameProject(gj.find((j) => j.id === b.closest(".project").dataset.id), () => renderGroup(gid));
@@ -251,10 +257,10 @@ function projectRow(j) {
     <div class="project" data-id="${esc(j.id)}">
       <div class="thumb" style="${j.has_thumb ? `background-image:url('/media/${encodeURIComponent(j.id)}/thumb.jpg')` : ""}"></div>
       <div>
-        <h3>${esc(j.name)}</h3>
-        <div class="meta">${j.duration ? fmtTime(j.duration) + " · " : ""}${new Date((j.created || j.updated) * 1000).toLocaleDateString()}</div>
+        <h3>${esc(j.name)} <span class="kind-tag ${j.kind === "studio" ? "k-studio" : ""}" title="${j.kind === "studio" ? "You record the lines; ElevenLabs changes your voice into each character’s" : "Claude writes the Hindi script; ElevenLabs speaks it"}">${j.kind === "studio" ? "🎙 Studio dub" : "AI dub"}</span></h3>
+        <div class="meta">${j.duration ? fmtTime(j.duration) + " · " : ""}${j.kind === "studio" ? `${j.recordings} recording${j.recordings === 1 ? "" : "s"} · ` : ""}${new Date((j.created || j.updated) * 1000).toLocaleDateString()}</div>
         ${j.status === "running" ? `<div class="msg">${esc(j.message)}</div><div class="progress"><div style="width:${Math.round(overallProgress(j) * 100)}%"></div></div>`
-          : attention ? `<div class="msg">${attention}</div>` : j.status === "error" ? `<div class="msg">${esc(j.message).slice(0, 140)}</div>` : ""}
+          : attention ? `<div class="msg">${attention}</div>` : ["error", "studio_error"].includes(j.status) ? `<div class="msg">${esc(j.message).slice(0, 140)}</div>` : ""}
       </div>
       <div class="row-end"><button class="btn btn-ghost btn-sm p-rename" title="Rename project">✎ Rename</button>${statusBadge(j)}</div>
     </div>`;
@@ -276,8 +282,19 @@ async function openNew(gid = "") {
   $("#new-error").hidden = true;
   $("#upload-progress").hidden = true;
   $("#new-submit").disabled = false;
+  setKind("tts");
   $("#new-dialog").showModal();
 }
+function setKind(kind) {
+  $$("input[name=kind]").forEach((r) => (r.checked = r.value === kind));
+  $$(".kind-opt").forEach((l) => l.classList.toggle("on", l.querySelector("input").value === kind));
+  const studio = kind === "studio";
+  $$(".tts-only").forEach((el) => (el.hidden = studio));
+  $$(".studio-only").forEach((el) => (el.hidden = !studio));
+  $("#new-submit").textContent = studio ? "Create and open Studio" : "Start dubbing";
+  if (studio) setTimeout(() => $("#studio-name").focus(), 0);
+}
+$$("input[name=kind]").forEach((r) => r.addEventListener("change", () => setKind(r.value)));
 function setPicked(f) {
   pickedFile = f;
   $("#drop").classList.add("has");
@@ -293,8 +310,25 @@ $("#group-input").addEventListener("change", (e) => {
   $("#new-group-input").hidden = e.target.value !== "__new";
   if (e.target.value === "__new") $("#new-group-input").focus();
 });
-$("#new-form").addEventListener("submit", (e) => {
+$("#new-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if ($("input[name=kind]:checked")?.value === "studio") {
+    const title = $("#studio-name").value.trim();
+    if (!title) { showNewError("Give the project a name."); return; }
+    $("#new-submit").disabled = true;
+    try {
+      let group = $("#group-input").value;
+      if (group === "__new") {
+        const name = $("#new-group-input").value.trim();
+        if (!name) throw new Error("Name the new group.");
+        group = (await api("/api/groups", { method: "POST", body: JSON.stringify({ name }) })).id;
+        S.groups = null;
+      }
+      const p = await api("/api/studio", { method: "POST", body: JSON.stringify({ title, group }) });
+      location.href = `/studio#/p/${encodeURIComponent(p.id)}`;
+    } catch (err) { showNewError(err.message); $("#new-submit").disabled = false; }
+    return;
+  }
   const path = $("#path-input").value.trim();
   if (!pickedFile && !path) { showNewError("Choose a video first."); return; }
   const fd = new FormData();
@@ -333,7 +367,7 @@ async function renderProject(first = false) {
   let j;
   try { j = await fetchJob(); } catch (e) { $("#app").innerHTML = `<p class="error">${esc(e.message)}</p>`; return; }
   if (first) {
-    if (!location.hash.includes("tab=")) S.tab = j.status === "needs_voices" ? "cast" : ["needs_approval", "needs_review"].includes(j.status) ? "script" : "watch";
+    if (!location.hash.includes("tab=")) S.tab = j.status === "needs_voices" ? (j.unresolved.length ? "script" : "cast") : ["needs_approval", "needs_review"].includes(j.status) ? "script" : "watch";
     $("#app").innerHTML = `
       <nav class="crumbs" id="p-crumbs"><a href="#/">Project groups</a><span>›</span><a id="p-crumb-group"></a></nav>
       <div class="page-head"><div class="head-left"><h1 id="p-title"></h1></div><div class="head-right"><div id="p-badge"></div><button class="btn btn-ghost btn-sm" id="p-rename">Rename</button><button class="btn btn-ghost btn-sm btn-del" id="p-del">Delete</button></div></div>
@@ -386,11 +420,18 @@ function renderAction(j) {
   if (j.status === "running") {
     html = action("a-running", `<div class="spinner"></div>`, stage ? stage.title : "Working",
       `${esc(j.message)}<div class="progress"><div style="width:${Math.round((j.progress || 0) * 100)}%"></div></div>`, "");
+  } else if ((j.missing_voices || []).length && !j.unresolved.length) {
+    html = action("a-attention", "🎭", `Choose a voice for ${esc(j.missing_voices.join(", "))}`,
+      "You gave some lines to this character in the Script. Pick a Hindi voice for them in Cast.",
+      `<button class="btn btn-primary" data-go="cast">Choose voices</button>`);
   } else if (j.status === "needs_voices") {
-    const n = j.unresolved.length;
+    const n = j.unresolved.length, mv = j.missing_voices || [];
     html = n
-      ? action("a-attention", "🎭", `Choose voices for ${n} new ${n === 1 ? "speaker" : "speakers"}`,
-          "Tell dubbit who they are and pick a Hindi voice. Characters are recognised automatically in future videos.",
+      ? action("a-attention", "🎭", `Check who says each line, then choose voices`,
+          "1. In <b>Script</b>, listen to the lines and fix any line given to the wrong character. 2. In <b>Cast</b>, name each speaker and pick a Hindi voice.",
+          `<button class="btn" data-go="script">1. Check the script</button><button class="btn btn-primary" data-go="cast">2. Choose voices</button>`)
+      : mv.length ? action("a-attention", "🎭", `Choose a voice for ${esc(mv.join(", "))}`,
+          "You gave some lines to this character in the Script. Pick a Hindi voice for them in Cast.",
           `<button class="btn btn-primary" data-go="cast">Choose voices</button>`)
       : action("a-attention", "🎭", "All voices chosen", "Continue to write the Hindi script and record it.",
           `<button class="btn btn-primary" data-run="0">Continue</button>`);
@@ -483,7 +524,7 @@ async function runJob(approve) {
 
 function renderTabs(j) {
   const changed = j.segments.filter((s) => s.changed && j.has_output).length;
-  const tabs = [["watch", "Watch"], ["cast", "Cast", j.unresolved.length], ["script", "Script", changed], ["log", "Log"]];
+  const tabs = [["watch", "Watch"], ["script", "Script", changed], ["cast", "Cast", j.unresolved.length + (j.missing_voices || []).length], ["log", "Log"]];
   $("#p-tabs").innerHTML = tabs.map(([k, label, n]) =>
     `<button class="tab ${S.tab === k ? "active" : ""}" data-tab="${k}">${label}${n ? `<span class="count">${n}</span>` : ""}</button>`).join("");
   $$("#p-tabs .tab").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
@@ -628,6 +669,7 @@ $("#vm-find").addEventListener("click", () => { $("#voices-dialog").close(); ope
 $("#vm-close").addEventListener("click", () => $("#voices-dialog").close());
 $("#voices-dialog").addEventListener("close", async () => {
   stopAudio();
+  if (EMBED) return embedClosed();
   if (S.job && S.job.group === VM.gid) { await loadGroupVoices(VM.gid); syncVoiceOptions(); }
   refreshList();
 });
@@ -724,7 +766,7 @@ $("#lib-back").addEventListener("click", () => {
   stopAudio(); $("#lib-dialog").close();
   openVoices(LIB.gid, LIB.gname || "this group", LIB.changed ? "cast" : null);
 });
-$("#lib-dialog").addEventListener("close", stopAudio);
+$("#lib-dialog").addEventListener("close", () => { stopAudio(); if (EMBED) embedClosed(); });
 
 /* ------------------------------------------------------------------ delete */
 function openDelete() {
@@ -856,7 +898,19 @@ function renderCast() {
       <button class="btn" id="voices-find">＋ Find more voices</button>
       <button class="btn btn-primary" id="cast-save" disabled>Save changes</button>
     </div>
-    <div class="cast-grid">${spk.map((s) => {
+    <div class="cast-grid">${(j.missing_voices || []).map((name) => `
+      <div class="card cast needs" data-char="${esc(name)}">
+        <div class="cast-head">
+          <div class="avatar" style="background:${colorFor(name)}">${esc(initials(name))}</div>
+          <div class="name"><b>${esc(name)}</b></div>
+        </div>
+        <div class="small muted">${((n) => `${n} ${n === 1 ? "line" : "lines"}`)(j.segments.filter((x) => x.character === name).length)} you gave to ${esc(name)} in the Script · <span class="tag-new">Needs a voice</span></div>
+        <div class="row">
+          <select class="c-voice"><option value="">Choose a Hindi voice…</option>${voiceOptions(voices, "")}</select>
+          <button class="btn btn-icon c-preview" title="Preview voice">▶</button>
+        </div>
+        <div class="cast-foot"><span class="small muted">Saved to this group, like any character</span><span class="small c-dirty" hidden>Changed</span></div>
+      </div>`).join("")}${spk.map((s) => {
       const keep = s.character === KEEP;
       const needs = j.unresolved.includes(s.id);
       const tag = s.auto ? `<span class="tag-ok">✓ Recognised · ${Math.round((s.score || 0) * 100)}% voice match</span>`
@@ -883,7 +937,16 @@ function renderCast() {
         </div>
       </div>`; }).join("")}</div>`;
 
-  const cards = $$(".cast").map((card) => {
+  const charCards = $$(".cast[data-char]").map((card) => {
+    const voice = $(".c-voice", card);
+    voice.addEventListener("change", () => { stopAudio(); updateCastBar(); });
+    $(".c-preview", card).addEventListener("click", (e) => {
+      const v = (S.voices || []).find((x) => x.voice_id === voice.value);
+      if (v && v.preview_url) playUrl(v.preview_url, e.currentTarget); else toast("Choose a voice to preview it");
+    });
+    return { card, charName: card.dataset.char, value: () => ({ voice_id: voice.value }), dirty: () => !!voice.value };
+  });
+  const cards = $$(".cast[data-spk]").map((card) => {
     const spkId = card.dataset.spk;
     const s = j.speakers.find((x) => x.id === spkId);
     const name = $(".c-name", card), voice = $(".c-voice", card), keep = $(".c-keep", card);
@@ -910,14 +973,14 @@ function renderCast() {
     }
     return c;
   });
-  S.castDirty = () => cards.some((c) => c.dirty());
+  S.castDirty = () => cards.some((c) => c.dirty()) || charCards.some((c) => c.dirty());
 
   function updateCastBar() {
-    const changed = cards.filter((c) => c.dirty());
-    cards.forEach((c) => { $(".c-dirty", c.card).hidden = !c.dirty(); c.card.classList.toggle("edited", c.dirty()); });
+    const changed = [...charCards, ...cards].filter((c) => c.dirty());
+    [...charCards, ...cards].forEach((c) => { $(".c-dirty", c.card).hidden = !c.dirty(); c.card.classList.toggle("edited", c.dirty()); });
     $("#cast-save").disabled = !changed.length;
     $("#cast-status").textContent = changed.length
-      ? `${changed.length} ${changed.length === 1 ? "speaker" : "speakers"} changed. Not saved yet.`
+      ? `${changed.length} ${changed.length === 1 ? "change" : "changes"}. Not saved yet.`
       : "Pick a character name and a Hindi voice for each speaker.";
   }
   updateCastBar();
@@ -933,12 +996,17 @@ function renderCast() {
 
   $("#cast-save").addEventListener("click", async () => {
     const changed = cards.filter((c) => c.dirty());
+    const charChanged = charCards.filter((c) => c.dirty());
     const missing = changed.find((c) => !c.value().character);
     if (missing) { toast("Type who this speaker is"); missing.name.focus(); return; }
     stopAudio();
     $("#cast-save").disabled = true;
     let r = null;
     try {
+      for (const c of charChanged) {
+        await api(`/api/jobs/${encodeURIComponent(j.id)}/characters/${encodeURIComponent(c.charName)}`,
+          { method: "PUT", body: JSON.stringify(c.value()) });
+      }
       for (const c of changed) {
         r = await api(`/api/jobs/${encodeURIComponent(j.id)}/speakers/${encodeURIComponent(c.spkId)}`,
           { method: "PUT", body: JSON.stringify(c.value()) });
@@ -957,14 +1025,17 @@ const SYNC = { ok: ["Fits lips", "s-ok"], fast: ["Slightly fast", "s-fast"], slo
 function renderScript() {
   const j = S.job;
   const KEEP = S.info.keep_original || "ORIGINAL";
-  const who = [...new Set(j.segments.map((s) => s.character).filter(Boolean))];
+  const whoOf = (s) => s.character || speakerName(s.speaker);
+  const who = [...new Set(j.segments.filter((s) => s.kind === "speech").map(whoOf))];
   const f = S.filter;
   const changed = j.segments.filter((s) => s.changed && j.has_output).length;
   const segs = j.segments.filter((s) =>
-    (!f.who || s.character === f.who) &&
+    (!f.who || whoOf(s) === f.who) &&
     (!f.bad || ["long", "short", "fast", "slow"].includes(s.sync)) &&
     (!f.q || (s.text + " " + s.hindi).toLowerCase().includes(f.q.toLowerCase())));
-  $("#p-body").innerHTML = `
+  const tip = j.status === "needs_voices" && j.unresolved.length
+    ? `<div class="script-tip">Name each speaker below (▶ to hear them). Then listen to the lines with ▶ Original: if a line has the wrong character, click the name on that line. Then go to <a data-go2="cast">Cast</a> to choose voices.</div>` : "";
+  $("#p-body").innerHTML = `${tip}${speakerStrip()}
     <div class="script-bar">
       <input type="text" id="f-q" placeholder="Search lines…" value="${esc(f.q)}">
       <select id="f-who"><option value="">All characters</option>${who.map((w) => `<option ${w === f.who ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>
@@ -977,8 +1048,84 @@ function renderScript() {
   $("#f-who").addEventListener("change", (e) => { f.who = e.target.value; renderScript(); });
   $("#f-bad").addEventListener("change", (e) => { f.bad = e.target.checked; renderScript(); });
   $("#apply")?.addEventListener("click", () => runJob(false));
+  $("[data-go2]")?.addEventListener("click", (e) => setTab(e.target.dataset.go2));
+  $$(".spk").forEach((row) => {
+    const spk = row.dataset.spk;
+    $(".spk-hear", row).addEventListener("click", (e) => playUrl(`/media/${encodeURIComponent(j.id)}/speaker/${encodeURIComponent(spk)}.mp3`, e.currentTarget));
+    $(".spk-sel", row).addEventListener("change", async (e) => {
+      let v = e.target.value;
+      if (v === "__new") {
+        v = await ask({ title: `Who is ${spk.replace("speaker_", "Speaker ")}?`, text: "All of this speaker’s lines get this name.", value: "", ok: "Save" });
+        if (!v) { S.sig = ""; renderScript(); return; }
+      }
+      stopAudio();
+      try { await nameSpeaker(spk, v); } catch (err) { toast(err.message); S.sig = ""; renderScript(); }
+    });
+  });
   $$(".line").forEach(bindLine);
   $$("textarea").forEach(autosize);
+}
+// who says this line: pick another character, or a new one
+function speakerName(spk) {
+  const sp = S.job.speakers.find((x) => x.id === spk);
+  return sp?.character && sp.character !== (S.info.keep_original || "ORIGINAL") ? sp.character : spk.replace("speaker_", "Speaker ");
+}
+function knownNames() {
+  const KEEP = S.info.keep_original || "ORIGINAL", names = new Set();
+  S.job.speakers.forEach((x) => x.character && x.character !== KEEP && names.add(x.character));
+  S.job.segments.forEach((x) => x.character && x.character !== KEEP && names.add(x.character));
+  (S.chars || []).forEach((c) => names.add(c.name));
+  return [...names].sort();
+}
+// name a whole speaker (all its lines) from the Script; the voice is picked in Cast
+async function nameSpeaker(spk, character) {
+  const sp = S.job.speakers.find((x) => x.id === spk);
+  await api(`/api/jobs/${encodeURIComponent(S.job.id)}/speakers/${encodeURIComponent(spk)}`, {
+    method: "PUT", body: JSON.stringify({ character, voice_id: null, name_only: true }) });
+  const known = (S.chars || []).find((c) => c.name === character && c.voice_id);
+  toast(known ? `${sp ? sp.all_lines || sp.lines : "All"} lines are now ${character} (voice already set)`
+              : `All lines of ${speakerName(spk)} are now ${character}. Pick a voice in Cast.`, 4500);
+  await fetchJob(); renderAction(S.job); renderTabs(S.job); renderSteps(S.job);
+  S.sig = ""; renderScript();
+}
+function speakerStrip() {
+  const KEEP = S.info.keep_original || "ORIGINAL";
+  const spk = S.job.speakers.filter((x) => x.all_lines || x.lines);
+  if (!spk.length) return "";
+  const names = knownNames();
+  return `<div class="spk-strip card">
+    <div class="spk-strip-head"><b>Speakers in this video</b><span class="small muted">Changing a name here changes all of that speaker’s lines. The name on a line below changes only that line.</span></div>
+    <div class="spk-list">${spk.map((x) => {
+      const nm = x.character && x.character !== KEEP ? x.character : "";
+      return `<div class="spk" data-spk="${esc(x.id)}">
+        <button class="btn btn-icon spk-hear" title="Hear this speaker">▶</button>
+        <div class="spk-txt"><div class="small muted">${esc(x.id.replace("speaker_", "Speaker "))} · ${x.lines} ${x.lines === 1 ? "line" : "lines"}</div>
+          <select class="spk-sel ${nm ? "" : "unset"}">
+            <option value="" ${nm ? "" : "selected"} disabled>Who is this?</option>
+            ${names.map((n) => `<option ${n === nm ? "selected" : ""}>${esc(n)}</option>`).join("")}
+            ${nm && !names.includes(nm) ? `<option selected>${esc(nm)}</option>` : ""}
+            <option value="__new">＋ New character…</option>
+            <option value="${esc(KEEP)}" ${x.character === KEEP ? "selected" : ""}>Don’t dub (keep original voice)</option>
+          </select></div>
+      </div>`; }).join("")}</div></div>`;
+}
+function whoPicker(s, KEEP) {
+  if (s.kind === "effort") return `<span class="who-chip" style="background:#9a9a9a">Sound</span>`;
+  const manual = (s.note || "").includes("manual-character");
+  const names = new Set();
+  S.job.speakers.forEach((x) => x.character && x.character !== KEEP && names.add(x.character));
+  S.job.segments.forEach((x) => x.character && x.character !== KEEP && names.add(x.character));
+  (S.chars || []).forEach((c) => names.add(c.name));
+  const cur = s.character === KEEP ? "__keep" : manual ? s.character : "";
+  const def = `Speaker: ${speakerName(s.speaker)}`;
+  const label = s.character === KEEP ? "Original voice" : s.character || speakerName(s.speaker);
+  return `<label class="who-pick ${manual ? "moved" : ""}" style="background:${colorFor(s.character || s.speaker)}" title="${manual ? "You changed who says this line" : "Who says this line? Changes only this line"}">
+      <span>${esc(label)}</span><span class="caret">▾</span>
+      <select class="who-sel">
+        <option value="" ${cur === "" ? "selected" : ""}>${esc(def)}</option>
+        <optgroup label="Said by">${[...names].sort().map((n) => `<option value="${esc(n)}" ${cur === n ? "selected" : ""}>${esc(n)}</option>`).join("")}</optgroup>
+        <option value="__new">＋ New character…</option>
+      </select></label>${manual ? `<span class="small muted moved-note">changed</span>` : ""}`;
 }
 function target(p) { return Math.max(3, Math.round((p.end - p.start) * 12)); }
 function lineCard(s, KEEP) {
@@ -988,13 +1135,16 @@ function lineCard(s, KEEP) {
   <div class="card line ${sound ? "effort" : ""} ${s.changed && S.job.has_output ? "changed" : ""}" data-sid="${s.id}">
     <div class="line-side">
       <span class="time">${fmtTime(s.start)}</span>
-      <span class="who-chip" style="background:${colorFor(s.character || s.speaker)}">${esc(s.character || s.speaker)}</span>
+      ${whoPicker(s, KEEP)}
       <span class="sync ${syncCls}">${syncText}</span>
     </div>
-    <div class="phrases">${s.phrases.map((p, k) => `
+    <div class="phrases">${S.splitSid === s.id ? `<div class="split-tip">✂ Click the word where the other person starts talking</div>` : ""}${s.phrases.map((p, k) => `
       <div class="phrase">
-        <div class="en">${esc(p.text)}<span class="dur">${(p.end - p.start).toFixed(1)}s</span></div>
-        ${sound ? `<div class="muted small" style="padding-top:8px">${s.kind === "effort" ? "Sound — the actor’s original audio is kept" : "Not dubbed — original voice kept"}</div>` : `
+        <div class="en">${S.splitSid === s.id ? p.text.split(" ").map((w, i) => (k || i)
+            ? `<span class="sw" data-k="${k}" data-w="${i}" title="Start the new line here">${esc(w)}</span>` : `<span>${esc(w)}</span>`).join(" ")
+          : esc(p.text)}<span class="dur">${(p.end - p.start).toFixed(1)}s</span></div>
+        ${sound ? `<div class="muted small" style="padding-top:8px">${s.kind === "effort" ? "Sound — the actor’s original audio is kept" : "Not dubbed — original voice kept"}</div>`
+          : !S.job.segments.some((x) => x.hindi) ? `<div class="muted small" style="padding-top:8px">Hindi is written after you choose voices</div>` : `
         <div class="hi-wrap"><textarea rows="1" data-k="${k}" lang="hi">${esc(p.hindi)}</textarea>
           <span class="fit ${fitBad(p) ? "bad" : ""}">${[...(p.hindi || "")].length}/${target(p)}</span></div>`}
       </div>`).join("")}
@@ -1003,6 +1153,8 @@ function lineCard(s, KEEP) {
       ${sound ? "" : `<div class="emos">${s.emotion.map((e) => `<span class="emo">${esc(e)}</span>`).join("")}<button class="emo-add">${s.emotion.length ? "edit" : "+ emotion"}</button></div>`}
       <div class="play-row">
         <button class="btn btn-sm p-orig">▶ Original</button>
+        ${s.kind === "speech" && (s.phrases.length > 1 || s.text.split(" ").length > 1)
+          ? `<button class="btn btn-sm l-split ${S.splitSid === s.id ? "on" : ""}" title="Two people in one line? Split it">${S.splitSid === s.id ? "Cancel split" : "✂ Split"}</button>` : ""}
         ${sound ? "" : `<button class="btn btn-sm p-hi" ${s.pieces.length ? "" : "disabled"}>▶ Hindi</button>`}
       </div>
     </div>
@@ -1028,12 +1180,40 @@ function bindLine(el) {
     t.addEventListener("change", () => saveLine(sid, { phrases: $$("textarea", el).map((x) => x.value) }));
   });
   $(".emo-add", el)?.addEventListener("click", (e) => openEmotions(e.currentTarget, s));
+  $(".l-split", el)?.addEventListener("click", () => { S.splitSid = S.splitSid === sid ? null : sid; S.sig = ""; renderScript(); });
+  $$(".sw", el).forEach((b) => b.addEventListener("click", async () => {
+    stopAudio();
+    S.splitSid = null;
+    try {
+      const r = await api(`/api/jobs/${encodeURIComponent(S.job.id)}/lines/${sid}/split`, { method: "POST", body: JSON.stringify({ at: Number(b.dataset.k), word: Number(b.dataset.w) }) });
+      await fetchJob(); renderAction(S.job); renderTabs(S.job); renderSteps(S.job);
+      S.sig = ""; renderScript();
+      const card = $(`.line[data-sid="${r.new_id}"]`);
+      card?.scrollIntoView({ block: "center" }); card?.classList.add("flash");
+      toast("Split into two lines. Click the name on the new line to set who says it.", 4500);
+    } catch (err) { toast(err.message); }
+  }));
+  $(".who-sel", el)?.addEventListener("change", async (e) => {
+    const v = e.target.value;
+    stopAudio();
+    if (v === "") { await saveLine(sid, { character: "" }); S.sig = ""; renderScript(); return; }  // back to its speaker
+    // a line's own name tag changes only this line; the Speakers bar changes all of a speaker's lines
+    let name = v;
+    if (v === "__new") {
+      name = await ask({ title: "Who says this line?", text: `“${s.text.slice(0, 110)}”`, value: "", ok: "Save" });
+      if (!name) { S.sig = ""; renderScript(); return; }
+    }
+    try { await saveLine(sid, { character: name }); } catch (err) { toast(err.message); }
+    S.sig = ""; renderScript();
+  });
 }
 
 async function saveLine(sid, body) {
   try {
     await api(`/api/jobs/${encodeURIComponent(S.job.id)}/lines/${sid}`, { method: "PATCH", body: JSON.stringify(body) });
-    toast(S.job.has_output ? "Saved. Press “Apply changes” to re-record it" : "Saved");
+    toast("character" in body && !(S.chars || []).some((c) => c.name === body.character && c.voice_id) && body.character
+      ? `Saved. Pick a voice for ${body.character} in the Cast tab`
+      : S.job.has_output ? "Saved. Press “Apply changes” to re-record it" : "Saved");
     await fetchJob();
     renderAction(S.job); renderTabs(S.job); renderSteps(S.job);
     const card = $(`.line[data-sid="${sid}"]`);
@@ -1100,5 +1280,17 @@ function renderLog() {
 }
 
 /* ------------------------------------------------------------------ start */
-loadInfo();
-route();
+/* /?embed=voices&gid=…&name=… shows only the Voices window (the Studio opens it over its page) */
+const EMBED = new URLSearchParams(location.search).get("embed") === "voices";
+function embedClosed() {
+  // the Voices window and the voice library hand over to each other: only finish when neither is open
+  setTimeout(() => { if (!document.querySelector("dialog[open]")) parent.postMessage({ type: "dubbit-voices-closed" }, location.origin); }, 60);
+}
+if (EMBED) {
+  const q = new URLSearchParams(location.search);
+  document.documentElement.classList.add("embed");
+  openVoices(q.get("gid"), q.get("name") || "this group", q.get("tab") || null);
+} else {
+  loadInfo();
+  route();
+}

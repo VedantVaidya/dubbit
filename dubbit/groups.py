@@ -114,6 +114,17 @@ def rename(gid: str, name: str) -> None:
     _write(data)
 
 
+def set_playlist(gid: str, playlist: dict | None) -> None:
+    """The YouTube playlist this group's videos go into: {"id", "title"} or None."""
+    data = load_all()
+    if gid in data:
+        if playlist:
+            data[gid]["playlist"] = playlist
+        else:
+            data[gid].pop("playlist", None)
+        _write(data)
+
+
 def delete(gid: str) -> None:
     data = load_all()
     if len(data) == 1:

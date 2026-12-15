@@ -18,9 +18,11 @@ from pydantic import BaseModel
 from .config import settings
 from .job import Job
 
-# upload videos + read which channel you signed in with (to show its name)
+# upload videos, read which channel you signed in with (to show its name),
+# and manage playlists (adding an upload to one needs the full "youtube" permission)
+MANAGE = "https://www.googleapis.com/auth/youtube"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
-          "https://www.googleapis.com/auth/youtube.readonly"]
+          "https://www.googleapis.com/auth/youtube.readonly", MANAGE]
 
 
 class Metadata(BaseModel):
@@ -172,33 +174,76 @@ def make_metadata(job: Job) -> Metadata:
     return meta
 
 
-def upload(job: Job, privacy: str | None = None, log=print, interactive: bool = False) -> str:
+def _yt(interactive: bool = False):
     from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
+    return build("youtube", "v3", credentials=_credentials(interactive), cache_discovery=False)
 
-    if not job.state.output or not Path(job.state.output).exists():
-        raise RuntimeError("This job has no finished video yet.")
-    meta = make_metadata(job)
-    yt = build("youtube", "v3", credentials=_credentials(interactive))
+
+def can_manage_playlists() -> bool:
+    """Older sign-ins only allowed uploading; playlists need one new sign-in."""
+    try:
+        creds = _saved()
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(creds) and MANAGE in (creds.scopes or [])
+
+
+def playlists() -> list[dict]:
+    """Your channel's playlists: [{"id", "title", "privacy"}]."""
+    yt, out, token = _yt(), [], None
+    while True:
+        r = yt.playlists().list(part="snippet,status", mine=True, maxResults=50, pageToken=token).execute()
+        out += [{"id": i["id"], "title": i["snippet"]["title"], "privacy": i.get("status", {}).get("privacyStatus", "")}
+                for i in r.get("items", [])]
+        token = r.get("nextPageToken")
+        if not token or len(out) >= 500:
+            return out
+
+
+def create_playlist(title: str, privacy: str = "public") -> str:
+    r = _yt().playlists().insert(part="snippet,status", body={
+        "snippet": {"title": title[:150], "defaultLanguage": "hi"}, "status": {"privacyStatus": privacy}}).execute()
+    return r["id"]
+
+
+def add_to_playlist(playlist_id: str, video_id: str) -> None:
+    _yt().playlistItems().insert(part="snippet", body={
+        "snippet": {"playlistId": playlist_id, "resourceId": {"kind": "youtube#video", "videoId": video_id}}}).execute()
+
+
+def upload_file(path: str | Path, title: str, description: str, tags: list[str], privacy: str,
+                progress=None, interactive: bool = False) -> str:
+    """Upload one video file; progress(fraction) is called as it goes. Returns the video id."""
+    from googleapiclient.http import MediaFileUpload
+    yt = _yt(interactive)
     body = {
-        "snippet": {"title": meta.title[:100], "description": meta.description[:4900],
-                    "tags": meta.tags, "categoryId": settings.youtube_category,
+        "snippet": {"title": title[:100], "description": description[:4900],
+                    "tags": tags, "categoryId": settings.youtube_category,
                     "defaultLanguage": "hi", "defaultAudioLanguage": "hi"},
-        "status": {"privacyStatus": privacy or settings.youtube_privacy,
-                   "selfDeclaredMadeForKids": False},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
-    media = MediaFileUpload(job.state.output, chunksize=8 * 1024 * 1024, resumable=True)
+    media = MediaFileUpload(str(path), chunksize=8 * 1024 * 1024, resumable=True)
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     resp = None
     while resp is None:
-        status, resp = req.next_chunk()
-        if status:
-            log(f"Uploading… {int(status.progress() * 100)}%")
-    job.state.youtube_id = resp["id"]
-    job.save()
+        status, resp = req.next_chunk(num_retries=3)
+        if status and progress:
+            progress(status.progress())
     title = resp.get("snippet", {}).get("channelTitle")
     if title and not CHANNEL.exists():
         CHANNEL.write_text(json.dumps({"id": resp["snippet"].get("channelId", ""), "title": title, "thumb": ""},
                                       ensure_ascii=False))
-    log(f"Uploaded: https://youtu.be/{resp['id']}")
     return resp["id"]
+
+
+def upload(job: Job, privacy: str | None = None, log=print, interactive: bool = False) -> str:
+    if not job.state.output or not Path(job.state.output).exists():
+        raise RuntimeError("This job has no finished video yet.")
+    meta = make_metadata(job)
+    vid = upload_file(job.state.output, meta.title, meta.description, meta.tags,
+                      privacy or settings.youtube_privacy,
+                      progress=lambda f: log(f"Uploading… {int(f * 100)}%"), interactive=interactive)
+    job.state.youtube_id = vid
+    job.save()
+    log(f"Uploaded: https://youtu.be/{vid}")
+    return vid

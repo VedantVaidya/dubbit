@@ -94,6 +94,11 @@ class Settings:
     duck_db: float = _float("DUCK_DB", 0.0)
     target_lufs: float = _float("TARGET_LUFS", -14.0)
 
+    # --- Studio (record your own voice, then change it with ElevenLabs) -------
+    sts_model: str = os.getenv("STS_MODEL", "eleven_voice_changer_v2")
+    # ElevenLabs bills the voice changer per minute of audio sent (pricing page: 1,000 / min).
+    sts_credits_per_min: float = _float("STS_CREDITS_PER_MIN", 1000)
+
     # --- speakers -----------------------------------------------------------
     speaker_match_threshold: float = _float("SPEAKER_MATCH_THRESHOLD", 0.80)
 
@@ -107,9 +112,13 @@ class Settings:
     cache_dir: Path = ROOT / "cache"
     library_dir: Path = ROOT / "library"
     inbox_dir: Path = ROOT / "inbox"
+    # Studio projects (your own voice) live next to the other projects, one folder each:
+    # their recordings, split audio, changed voices and exports
+    studio_dir: Path = ROOT / "jobs"
     secrets_dir: Path = ROOT / "secrets"
 
 
 settings = Settings()
-for _d in (settings.jobs_dir, settings.cache_dir, settings.library_dir, settings.inbox_dir):
+for _d in (settings.jobs_dir, settings.cache_dir, settings.library_dir, settings.inbox_dir,
+           settings.studio_dir):
     _d.mkdir(parents=True, exist_ok=True)

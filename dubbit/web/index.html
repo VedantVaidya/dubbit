@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>dubbit</title>
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
-  <link rel="stylesheet" href="/static/style.css?v=23">
+  <link rel="stylesheet" href="/static/style.css?v=33">
 </head>
 <body>
   <header class="topbar">
@@ -28,13 +28,22 @@
   <dialog id="new-dialog">
     <form id="new-form" method="dialog">
       <h2>New Hindi dub</h2>
-      <label class="drop" id="drop">
+      <div class="kind-pick">
+        <label class="kind-opt on"><input type="radio" name="kind" value="tts" checked><b>AI dub</b><span>Claude writes the Hindi script and ElevenLabs speaks every line.</span></label>
+        <label class="kind-opt"><input type="radio" name="kind" value="studio"><b>🎙 Studio dub</b><span>You record the lines in your own voice. ElevenLabs changes it into each character’s voice.</span></label>
+      </div>
+      <label class="field studio-only" hidden>
+        <span>Project name</span>
+        <input type="text" id="studio-name" placeholder="GTA V – Mission 3">
+        <span class="hint">You add the videos (intro, gameplay) and cut them in the Studio.</span>
+      </label>
+      <label class="drop tts-only" id="drop">
         <input type="file" id="file-input" accept="video/*" hidden>
         <div class="drop-icon">⬆</div>
         <div><strong>Drop a video here</strong> or click to choose</div>
         <div class="muted small" id="drop-name">The original-language video (MP4, MOV, MKV…)</div>
       </label>
-      <details class="path-details">
+      <details class="path-details tts-only">
         <summary>Or use a file already on this Mac</summary>
         <input type="text" id="path-input" placeholder="/Users/you/Videos/mission.mp4">
       </details>
@@ -42,14 +51,14 @@
         <span>Project group</span>
         <select id="group-input"></select>
         <input type="text" id="new-group-input" placeholder="New group name, e.g. GTA V" hidden>
-        <span class="hint">Videos in the same group share characters and voices.</span>
+        <span class="hint">Projects in the same group share characters and voices.</span>
       </label>
-      <label class="field">
+      <label class="field tts-only">
         <span>What is this video?</span>
         <input type="text" id="context-input" placeholder="GTA V, mission ‘Complications’: Michael, Franklin, Simeon">
         <span class="hint">Helps the translation: game, scene, who is talking.</span>
       </label>
-      <label class="check"><input type="checkbox" id="upload-input"> Upload to YouTube when it’s finished</label>
+      <label class="check tts-only"><input type="checkbox" id="upload-input"> Upload to YouTube when it’s finished</label>
       <div class="progress" id="upload-progress" hidden><div></div></div>
       <p class="error" id="new-error" hidden></p>
       <div class="dialog-actions">
@@ -129,6 +138,6 @@
   </dialog>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>

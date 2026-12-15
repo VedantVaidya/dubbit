@@ -259,16 +259,43 @@ def _speaker_audio(job: Job, segs: list[Segment], max_seconds: float = 25.0) -> 
 def apply_speaker_map(job: Job) -> None:
     segs = job.load_segments()
     for s in segs:
+        ch = job.state.speakers.get(s.speaker, {}).get("character")
+        if "manual-character" in s.note and ch and s.character == ch:
+            s.note = s.note.replace("manual-character", "").strip()  # now the same as its speaker
         if "manual-character" not in s.note:
-            s.character = job.state.speakers.get(s.speaker, {}).get("character")
+            s.character = ch
     job.save_segments(segs)
+
+
+def _manual(s: Segment) -> bool:
+    return "manual-character" in s.note
+
+
+def speaker_lines(job: Job) -> dict[str, int]:
+    """Dialogue lines per speaker, not counting lines you moved to another character."""
+    out: dict[str, int] = {}
+    for s in job.load_segments():
+        if s.kind == "speech" and not _manual(s):
+            out[s.speaker] = out.get(s.speaker, 0) + 1
+    return out
+
+
+def missing_voices(job: Job) -> list[str]:
+    """Characters you picked for single lines in the script that have no voice yet."""
+    names = []
+    for s in job.load_segments():
+        if (_manual(s) and s.kind == "speech" and s.character and s.character != KEEP_ORIGINAL
+                and s.character not in names and not characters.voice_for(job.state.group, s.character)):
+            names.append(s.character)
+    return names
 
 
 def unresolved_speakers(job: Job) -> list[str]:
     out = []
+    counts = speaker_lines(job)
     for spk, info in job.state.speakers.items():
-        if not info.get("lines"):
-            continue  # only sounds, nothing to dub
+        if not info.get("lines") or not counts.get(spk):
+            continue  # only sounds, or every line moved to another character
         ch = info.get("character")
         if not ch or (ch != KEEP_ORIGINAL and not characters.voice_for(job.state.group, ch)):
             out.append(spk)
@@ -314,6 +341,9 @@ def step_speakers(job: Job, log: Log) -> None:
     if pending:
         raise Paused(f"{len(pending)} new {'speaker needs' if len(pending) == 1 else 'speakers need'} "
                      f"a character and voice")
+    novoice = missing_voices(job)
+    if novoice:
+        raise Paused(f"Choose a voice for {', '.join(novoice)}")
 
 
 def assign_speaker(job: Job, speaker: str, character: str, voice: str | None = None) -> None:
@@ -821,6 +851,64 @@ def run(job: Job, log: Log = print, approve: bool = False) -> str:
 
 
 # ============================================================ edits from the script editor
+def _word_times(job: Job, p: dict) -> list[tuple[float, float]] | None:
+    """Start/end of each word of a phrase, from the transcript (None if they don't line up)."""
+    tr = job.dir / "transcript.json"
+    if not tr.exists():
+        return None
+    ws = [w for w in json.loads(tr.read_text()).get("words", [])
+          if w.get("type") == "word" and p["start"] - 0.02 <= float(w.get("start") or 0) <= p["end"] + 0.02]
+    if len(ws) != len(p["text"].split()):
+        return None
+    return [(float(w["start"]), float(w["end"])) for w in ws]
+
+
+def _split_phrase(job: Job, p: dict, word: int) -> tuple[dict, dict]:
+    toks = p["text"].split()
+    times = _word_times(job, p)
+    if times:
+        end1, start2 = times[word - 1][1], times[word][0]
+    else:  # no word timings: split in proportion to the letters
+        frac = len(" ".join(toks[:word])) / max(1, len(p["text"]))
+        end1 = start2 = p["start"] + (p["end"] - p["start"]) * frac
+    a = {**p, "end": round(end1, 3), "text": " ".join(toks[:word]), "hindi": ""}
+    b = {**p, "start": round(start2, 3), "text": " ".join(toks[word:]), "hindi": ""}
+    return a, b
+
+
+def split_line(job: Job, seg_id: int, at: int, word: int = 0) -> int:
+    """Split a line in two where the speaker changes: before word `word` of phrase
+    `at` (word 0 = between phrases). Returns the new line's id. Free: nothing is
+    transcribed again."""
+    import dataclasses
+    segs = job.load_segments()
+    i = next((k for k, s in enumerate(segs) if s.id == seg_id), None)
+    if i is None:
+        raise KeyError(f"No line {seg_id}")
+    s = segs[i]
+    if not 0 <= at < len(s.phrases) or not 0 <= word < len(s.phrases[at]["text"].split()):
+        raise ValueError("Pick a word to start the new line")
+    if word:
+        a, b = _split_phrase(job, s.phrases[at], word)
+        s.phrases[at:at + 1] = [a, b]
+        at += 1
+    if at == 0:
+        raise ValueError("Pick a word after the first one")
+    first, second = s.phrases[:at], s.phrases[at:]
+    b = dataclasses.replace(s, id=max(x.id for x in segs) + 1, start=second[0]["start"], end=s.end,
+                            text=" ".join(p["text"] for p in second), phrases=[dict(p) for p in second],
+                            emotion=list(s.emotion), features={}, tts_file=None, pieces=[], sync="")
+    s.phrases, s.end = first, first[-1]["end"]
+    s.text = " ".join(p["text"] for p in first)
+    s.tts_file, s.pieces, s.sync = None, [], ""
+    segs.insert(i + 1, b)
+    analyse_delivery(job, segs)  # loudness/pitch/pace for the two new lines
+    job.save_segments(segs)
+    if "estimate" in job.state.done_steps:
+        job.invalidate_from("estimate")
+    return b.id
+
+
 def edit_line(job: Job, seg_id: int, phrases: list[str] | None = None,
               emotion: list[str] | None = None, character: str | None = None,
               keep_original: bool | None = None) -> None:
@@ -835,8 +923,17 @@ def edit_line(job: Job, seg_id: int, phrases: list[str] | None = None,
                 s.note = (s.note.replace("refit", "") + " edited").strip()
         if emotion is not None:
             s.emotion = translate._clean_emotions(emotion)
-        if character is not None and character != s.character:
-            s.character, s.note = character, (s.note + " manual-character").strip()
+        if character is not None:
+            character = character.strip()
+            if not character:  # back to whoever the speaker is
+                new = job.state.speakers.get(s.speaker, {}).get("character")
+                note = s.note.replace("manual-character", "").strip()
+            else:
+                new, note = character, s.note if _manual(s) else (s.note + " manual-character").strip()
+            if new != s.character and "edited" not in s.note:
+                for p in s.phrases:  # rewrite the Hindi for the new character (verbs change with gender)
+                    p["hindi"] = ""
+            s.character, s.note = new, note
         if keep_original is not None:
             s.kind = "effort" if keep_original else "speech"
         s.pieces = []
